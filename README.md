@@ -1,93 +1,96 @@
-# tugas-besar-if3130-sistem-paralel-dan-terdistribusi-PanitiaLapanganZonaK1
+# consensus-wise
 
+*Agreement, one log entry at a time.*
 
+**consensus-wise** is a distributed key-value store built in Rust, with a
+self-implemented Raft consensus algorithm at its core. Four servers work toward
+one consistent view of the data, coordinating through leader election and a
+replicated log. The project explores what it takes to keep that agreement when
+nodes stop, connections fail, and cluster membership changes.
 
-## Getting started
+## Specifications
 
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
+The intended system follows these specifications:
 
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
+| Area | Specification |
+| --- | --- |
+| Language | Rust 2024, with a pinned toolchain and dependency lockfile |
+| Consensus | Self-implemented Raft; four initial voters, with three needed for a majority |
+| Execution | Pure consensus core with a Tokio actor runtime |
+| Communication | TCP with length-prefixed JSON messages and a separate CLI client |
+| Key-value operations | `ping`, `get`, `set`, `strln`, `del`, and `append`; `strlen` accepted as an alias |
+| Consistency | Leader-only requests, quorum-confirmed reads, and writes acknowledged after commitment and application |
+| Persistence | Durable write-ahead log, restart recovery, snapshots, and log compaction |
+| Membership | Serialized addition/removal of one voter at a time; new nodes catch up before promotion |
+| Transactions | Atomic operation batches and request deduplication for safe retries |
+| Deployment | Docker Compose, with Portainer CE and Dozzle for local operations |
 
-## Add your files
+The current implementation provides the workspace, shared contracts, follower
+core boundary, deterministic simulator, and subsystem API scaffolds. Election,
+replication, durable storage, KV execution, networking, and deployment are still
+under development.
 
-* [Create](https://docs.gitlab.com/user/project/repository/web_editor/#create-a-file) or [upload](https://docs.gitlab.com/user/project/repository/web_editor/#upload-a-file) files
-* [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
+For implementation details, see the [architecture](docs/architecture.md),
+[decisions](docs/decisions.md), and
+[membership transition cases](docs/membership-transition-cases.md).
 
+## How to run
+
+Install Rust through `rustup`, then run these commands from the repository root.
+The repository selects the pinned toolchain automatically; the first build
+requires internet access to download dependencies.
+
+### Build
+
+```sh
+cargo build --workspace --locked
 ```
-cd existing_repo
-git remote add origin https://gitlab.sister.works/13524037/tugas-besar-if3130-sistem-paralel-dan-terdistribusi-panitialapanganzonak1.git
-git branch -M main
-git push -uf origin main
+
+### Server and client
+
+Inspect the available entry points:
+
+```sh
+cargo run -p raft-server --locked -- --help
+cargo run -p raft-cli --locked -- --help
 ```
 
-## Integrate with your tools
+The scaffold accepts a server configuration path and a client seed address:
 
-* [Set up project integrations](https://gitlab.sister.works/13524037/tugas-besar-if3130-sistem-paralel-dan-terdistribusi-panitialapanganzonak1/-/settings/integrations)
+```sh
+cargo run -p raft-server --locked -- --config configs/node.example.json
+cargo run -p raft-cli --locked -- --node 127.0.0.1:7001
+```
 
-## Collaborate with your team
+Both invocations currently exit with an explicit unsupported error. The
+configuration file is a template; these commands do not yet start a cluster or
+execute a KV request.
 
-* [Invite team members and collaborators](https://docs.gitlab.com/user/project/members/)
-* [Create a new merge request](https://docs.gitlab.com/user/project/merge_requests/creating_merge_requests/)
-* [Automatically close issues from merge requests](https://docs.gitlab.com/user/project/issues/managing_issues/#closing-issues-automatically)
-* [Enable merge request approvals](https://docs.gitlab.com/user/project/merge_requests/approvals/)
-* [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+### Tests and checks
 
-## Test and Deploy
+The tests run locally without Docker:
 
-Use the built-in continuous integration in GitLab.
+```sh
+cargo test --workspace --locked
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+```
 
-* [Get started with GitLab CI/CD](https://docs.gitlab.com/ci/quick_start/)
-* [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/user/application_security/sast/)
-* [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/topics/autodevops/requirements/)
-* [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/user/clusters/agent/)
-* [Set up protected environments](https://docs.gitlab.com/ci/environments/protected_environments/)
+To run the deterministic simulator separately:
 
-***
+```sh
+cargo test -p raft-core --test simulation --locked
+```
 
-# Editing this README
+## Team and task allocation
 
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
+**Course:** IF3130 - Parallel and Distributed Systems
 
-## Suggestions for a good README
+**Team:** PanitiaLapanganZonaK1
 
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
+| Name | Student ID | Role | Responsibilities |
+| --- | --- | --- | --- |
+| Arghawisesa Dwinanda A | 13524100 | 4 - Runtime, transport and infrastructure | Actor runtime, TCP/JSON transport, server, deployment, CI, and demo tooling |
+| Samuelson Dharmawan T | 13524001 | 2 - Replication and storage | Log replication, commit advancement, durable storage, recovery, snapshots, and compaction |
+| Neswa Eka Anggara | 13524136 | 3 - KV and client | KV operations, atomic transactions, request deduplication, application snapshots, and CLI |
+| Nicholas Wise Saragih S | 13524037 | 1 - Raft consensus | Initial repository scaffolding, shared contracts, elections, leader authority, membership policy, and deterministic simulation |
