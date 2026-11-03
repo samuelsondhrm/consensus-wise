@@ -11,8 +11,6 @@ struct Args {
 }
 
 fn main() -> Result<(), raft_types::Unsupported> {
-    let _args = Args::parse();
-    Err(raft_types::Unsupported {
-        feature: "server runtime",
-    })
+    let args = Args::parse();
+    raft_runtime::run(&args.config)
 }
