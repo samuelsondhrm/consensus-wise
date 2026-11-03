@@ -1,0 +1,82 @@
+# Initial scaffold architecture
+
+Status: PIC1 scaffold only, following the team's agreed task allocation.
+This document describes implemented interfaces and their handoff limits;
+it does not claim a working Raft cluster.
+
+## Dependency direction
+
+raft-types holds shared domain records and Serde representations. Core, storage
+and KV depend only on those shared contracts. Transport owns envelopes and framing;
+runtime depends on all five libraries. The server invokes runtime; the separate
+CLI depends on transport/types. Core has no Tokio, transport, runtime, filesystem
+or KV dependency. There is no Raft library dependency.
+
+## Published interfaces
+
+| Surface           | Signature / location                                                      |
+| ----------------- | ------------------------------------------------------------------------- |
+| Core construction | RaftCore::new(RecoveredState, CoreConfig) -> RaftCore                     |
+| Core input        | RaftCore::step(RaftEvent) -> Vec<Effect>                                  |
+| Local status      | RaftCore::status() -> CoreStatus                                          |
+| Timer input       | ElectionTimer { generation: TimerGeneration, deadline: LogicalTime }      |
+| Membership views  | effective_configuration(&Configuration, &[LogEntry]) -> &Configuration    |
+| Quorum            | has_quorum(&Configuration, &BTreeSet<NodeId>) -> bool                     |
+| Storage           | Storage::{recover, persist, publish_snapshot, read_snapshot}              |
+| Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
+| Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
+| Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
+| Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
+
+All shared IDs, log entries, commands, results, events/effects and status records
+come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
+nonempty strings at construction/decoding. RequestKey retains the frozen String
+fields; canonical decimal/sequence validation belongs to PIC3's admission boundary.
+Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally
+use empty struct variants to encode empty JSON objects. Strlen accepts strlen but
+always encodes strln. Domain representations are reused by wire DTOs.
+
+RecoveredState is a trusted, storage-validated input, not raw WAL data. PIC2 must
+validate log continuity, identity, snapshots, hashes and configuration history.
+PIC4 must restore the decoded application snapshot before delivering events.
+Core starts as follower with unknown leader, recovered term/vote and commit/applied
+at the snapshot boundary (zero without a snapshot). A retained durable suffix is
+not automatically committed. Effective membership comes from its latest config
+entry; committed membership initially comes from the snapshot or initial config.
+
+Timer generations and deadlines are supplied by the caller. LogicalTime and Millis
+use milliseconds within a process/simulation epoch; no real clock or random sampling
+occurs inside core. S2 must add timer rearming, randomized delay selection through
+runtime input and durable election continuations.
+
+Current follower requests yield NotLeader. Stale/early election timers and follower
+heartbeat timers are ignored. Active election timers, RPCs and unsupported successful
+completion events yield StopNode. Storage failures also stop the node. A stopped
+core produces no further effects. There are no successful votes, appends, reads or
+writes. Local status() is an inspection API: exposing cluster_status over the
+network still requires the frozen leader authority barrier.
+
+Storage and application traits have explicit unavailable defaults, implemented by
+UnavailableStorage and UnavailableStateMachine. Codec, transport, log lookup and
+replication APIs also fail explicitly. Their owning PICs must replace these stubs.
+The runtime never treats returned effect order as proof of completion. A Persist
+effect's ID must equal its batch ID and be correlated with Persisted; this execution
+and validation path is not implemented yet.
+
+Snapshot application data is a typed handoff schema containing sorted KV maps,
+last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
+validation and serialized format before implementing persistence. Wire DTO decoding
+alone does not validate version, bounds, request IDs or application admission; PIC4's
+codec and PIC3's validation remain unavailable.
+
+## Simulator use
+
+Run cargo test -p raft-core --test simulation --locked. schedule() takes an explicit
+logical timestamp, node identity and typed event. Delivery sorts by time and then
+FIFO insertion order. Timer event timestamps must match delivery timestamps.
+Unknown destinations and scheduling into the logical past are rejected.
+
+step() delivers one event to the real core and records the event/effects in trace.
+It never fabricates durable receipts or network replies. Explicit schedules replay
+without a seed or wall clock. Random faults, seed capture, persistence models and
+full safety invariants are later sprint work; PIC2/PIC3/PIC4 contribute their models.
