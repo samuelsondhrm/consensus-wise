@@ -1,0 +1,23 @@
+image: rust:1.99.1
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo-home"
+  CARGO_TERM_COLOR: always
+
+cache:
+  key:
+    files:
+      - Cargo.lock
+  paths:
+    - .cargo-home/registry/
+    - .cargo-home/git/
+    - target/
+
+stages:
+  - check
+
+workspace:
+  stage: check
+  script:
+    - rustup component add rustfmt clippy
+    - ./scripts/check.sh
