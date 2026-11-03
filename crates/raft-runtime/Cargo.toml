@@ -1,0 +1,23 @@
+[package]
+name = "raft-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+raft-types.workspace = true
+raft-core.workspace = true
+raft-storage.workspace = true
+kv-state-machine.workspace = true
+raft-transport.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[[test]]
+name = "integration"
+path = "../../tests/integration/main.rs"
