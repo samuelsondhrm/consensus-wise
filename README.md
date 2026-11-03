@@ -1,6 +1,6 @@
 # consensus-wise
 
-*Agreement, one log entry at a time.*
+_Consensus, one election at a time._
 
 **consensus-wise** is a distributed key-value store built in Rust, with a
 self-implemented Raft consensus algorithm at its core. Four servers work toward
@@ -12,18 +12,18 @@ nodes stop, connections fail, and cluster membership changes.
 
 The intended system follows these specifications:
 
-| Area | Specification |
-| --- | --- |
-| Language | Rust 2024, with a pinned toolchain and dependency lockfile |
-| Consensus | Self-implemented Raft; four initial voters, with three needed for a majority |
-| Execution | Pure consensus core with a Tokio actor runtime |
-| Communication | TCP with length-prefixed JSON messages and a separate CLI client |
-| Key-value operations | `ping`, `get`, `set`, `strln`, `del`, and `append`; `strlen` accepted as an alias |
-| Consistency | Leader-only requests, quorum-confirmed reads, and writes acknowledged after commitment and application |
-| Persistence | Durable write-ahead log, restart recovery, snapshots, and log compaction |
-| Membership | Serialized addition/removal of one voter at a time; new nodes catch up before promotion |
-| Transactions | Atomic operation batches and request deduplication for safe retries |
-| Deployment | Docker Compose, with Portainer CE and Dozzle for local operations |
+| Area                 | Specification                                                                                          |
+| -------------------- | ------------------------------------------------------------------------------------------------------ |
+| Language             | Rust 2024, with a pinned toolchain and dependency lockfile                                             |
+| Consensus            | Self-implemented Raft; four initial voters, with three needed for a majority                           |
+| Execution            | Pure consensus core with a Tokio actor runtime                                                         |
+| Communication        | TCP with length-prefixed JSON messages and a separate CLI client                                       |
+| Key-value operations | `ping`, `get`, `set`, `strln`, `del`, and `append`; `strlen` accepted as an alias                      |
+| Consistency          | Leader-only requests, quorum-confirmed reads, and writes acknowledged after commitment and application |
+| Persistence          | Durable write-ahead log, restart recovery, snapshots, and log compaction                               |
+| Membership           | Serialized addition/removal of one voter at a time; new nodes catch up before promotion                |
+| Transactions         | Atomic operation batches and request deduplication for safe retries                                    |
+| Deployment           | Docker Compose, with Portainer CE and Dozzle for local operations                                      |
 
 The current implementation provides the workspace, shared contracts, follower
 core boundary, deterministic simulator, and subsystem API scaffolds. Election,
@@ -88,9 +88,9 @@ cargo test -p raft-core --test simulation --locked
 
 **Team:** PanitiaLapanganZonaK1
 
-| Name | Student ID | Role | Responsibilities |
-| --- | --- | --- | --- |
-| Arghawisesa Dwinanda A | 13524100 | 4 - Runtime, transport and infrastructure | Actor runtime, TCP/JSON transport, server, deployment, CI, and demo tooling |
-| Samuelson Dharmawan T | 13524001 | 2 - Replication and storage | Log replication, commit advancement, durable storage, recovery, snapshots, and compaction |
-| Neswa Eka Anggara | 13524136 | 3 - KV and client | KV operations, atomic transactions, request deduplication, application snapshots, and CLI |
-| Nicholas Wise Saragih S | 13524037 | 1 - Raft consensus | Initial repository scaffolding, shared contracts, elections, leader authority, membership policy, and deterministic simulation |
+| Name                    | NIM      | Responsibilities                                                                                                               |
+| ----------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| Arghawisesa Dwinanda A  | 13524100 | Actor runtime, TCP/JSON transport, server, deployment, CI, and demo tooling                                                    |
+| Samuelson Dharmawan T   | 13524001 | Log replication, commit advancement, durable storage, recovery, snapshots, and compaction                                      |
+| Neswa Eka Anggara       | 13524136 | KV operations, atomic transactions, request deduplication, application snapshots, and CLI                                      |
+| Nicholas Wise Saragih S | 13524037 | Initial repository scaffolding, shared contracts, elections, leader authority, membership policy, and deterministic simulation |

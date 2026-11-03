@@ -31,15 +31,15 @@ These notes record scaffold decisions within the team's agreed task allocation.
 
 ## Pending official QnA
 
-| Question                                                    | Frozen working decision                                                            | Owner / revisit         |
-| ----------------------------------------------------------- | ---------------------------------------------------------------------------------- | ----------------------- |
-| May concurrent add/remove arrivals serialize?               | One in-flight voter change; bounded queue; normal writes continue during staging   | PIC1 / before membership implementation |
-| Must an ordinary restart register again?                    | Reuse durable identity and directory; existing voter reconnects without add_member | PIC1 / before membership implementation        |
-| Do ping, request_log and diagnostics need quorum authority? | All public reads require the same fresh leader authority barrier                   | PIC1 / before replicated service integration        |
+| Question                                                    | Frozen working decision                                                            | Owner / revisit                              |
+| ----------------------------------------------------------- | ---------------------------------------------------------------------------------- | -------------------------------------------- |
+| May concurrent add/remove arrivals serialize?               | One in-flight voter change; bounded queue; normal writes continue during staging   | PIC1 / before membership implementation      |
+| Must an ordinary restart register again?                    | Reuse durable identity and directory; existing voter reconnects without add_member | PIC1 / before membership implementation      |
+| Do ping, request_log and diagnostics need quorum authority? | All public reads require the same fresh leader authority barrier                   | PIC1 / before replicated service integration |
 | Are atomic batches accepted for the transaction bonus?      | One log entry, staged atomic application, ordered results                          | PIC3 / before transaction integration        |
-| What are length and missing-key rules?                      | Unicode scalar count, missing length zero; accept strlen alias, encode strln       | PIC3 / before initial integration        |
-| What history should request_log expose after compaction?    | Snapshot boundary and labeled retained suffix                                      | PIC2 / before snapshot integration        |
-| What is the exact impairment command?                       | Recover official PDF/QnA command before implementation                             | PIC4 / before release rehearsal        |
+| What are length and missing-key rules?                      | Unicode scalar count, missing length zero; accept strlen alias, encode strln       | PIC3 / before initial integration            |
+| What history should request_log expose after compaction?    | Snapshot boundary and labeled retained suffix                                      | PIC2 / before snapshot integration           |
+| What is the exact impairment command?                       | Recover official PDF/QnA command before implementation                             | PIC4 / before release rehearsal              |
 
 No official answers are recorded yet. Review the original course materials when
 available; the referenced PDF/specification files were not present in this checkout.
