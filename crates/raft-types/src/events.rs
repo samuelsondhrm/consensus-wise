@@ -1,8 +1,8 @@
 use crate::{
-    AppliedEntry, ClientRequest, ClientResponse, CoreStatus, EffectId, LocalToken, LogEntry,
-    LogIndex, LogicalTime, Millis, NodeId, PersistBatch, RequestKey, RpcId, RpcRequest,
-    RpcResponse, SnapshotMeta, SnapshotReceipt, StagedSnapshotHandle, StorageError, StorageReceipt,
-    Term, TimerGeneration, TransportError,
+    AppliedEntry, ClientRequest, ClientResponse, Configuration, CoreStatus, EffectId, LocalToken,
+    LogEntry, LogIndex, LogicalTime, Millis, NodeId, PersistBatch, RequestKey, RpcId, RpcRequest,
+    RpcResponse, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt, Term, TimerGeneration,
+    TransportError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,11 +103,14 @@ pub enum Effect {
     CreateSnapshot {
         effect_id: EffectId,
         through_index: LogIndex,
+        term: Term,
+        /// Committed at `through_index`, not the later effective configuration.
+        configuration: Configuration,
     },
     InstallSnapshot {
         effect_id: EffectId,
         meta: SnapshotMeta,
-        staged_handle: StagedSnapshotHandle,
+        bytes: Vec<u8>,
     },
     EmitEvent {
         structured_fields: StructuredEvent,

@@ -36,9 +36,6 @@ pub struct RecoveredState {
     pub initial_configuration: Configuration,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedSnapshotHandle(pub String);
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
     #[error("unsupported storage operation: {0}")]

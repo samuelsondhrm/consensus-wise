@@ -44,6 +44,14 @@ at the snapshot boundary (zero without a snapshot). A retained durable suffix is
 not automatically committed. Effective membership comes from its latest config
 entry; committed membership initially comes from the snapshot or initial config.
 
+Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
+boundary term and committed configuration; InstallSnapshot carries the complete
+snapshot bytes, with chunks staged in core memory, so there is no staged handle type.
+Storage backends will be opened with the configured cluster and node identity and
+validate it against meta.json on recovery; no backend exists yet. One PersistBatch is one
+WAL record holding hard state, truncation and entries in a single WAL file, and
+publish_snapshot is the only compaction step.
+
 Timer generations and deadlines are supplied by the caller. LogicalTime and Millis
 use milliseconds within a process/simulation epoch; no real clock or random sampling
 occurs inside core. S2 must add timer rearming, randomized delay selection through
