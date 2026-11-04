@@ -1,4 +1,4 @@
-//! Ordered worker API; PIC2 supplies memory and filesystem implementations.
+//! Ordered storage worker API, executed off the async runtime.
 use raft_types::{
     PersistBatch, RecoveredState, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt,
 };

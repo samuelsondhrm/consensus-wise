@@ -1,4 +1,4 @@
-//! Pure follower scaffold. Consensus transitions are introduced in S2.
+//! Pure consensus core: events in, effects out, no I/O.
 pub mod election;
 pub mod log;
 pub mod membership;

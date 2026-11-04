@@ -1,4 +1,4 @@
-//! Canonical contracts shared by all owners. No I/O, clocks or runtime dependencies.
+//! Shared domain types. No I/O, clocks or runtime dependencies.
 
 mod application;
 mod client;
@@ -18,7 +18,7 @@ pub use rpc::*;
 pub use status::*;
 pub use storage::*;
 
-/// An interface whose implementation belongs to a later scaffold handoff.
+/// An interface that is not implemented.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unsupported: {feature} is not implemented")]
 pub struct Unsupported {

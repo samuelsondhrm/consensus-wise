@@ -1,4 +1,4 @@
-//! PIC3's serialized application boundary; no placeholder reports successful apply.
+//! Serialized application boundary; no placeholder reports successful apply.
 use raft_types::{
     ApplyResult, ClientCommand, CommandLimits, LogIndex, LogPayload, Operation, OperationResult,
     StateMachineSnapshot, Unsupported,

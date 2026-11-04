@@ -1,4 +1,4 @@
-//! PIC2 owns logical log lookup, snapshot boundaries and suffix repair.
+//! Logical log lookup, snapshot boundaries and suffix repair.
 use raft_types::{LogIndex, StorageError, Term};
 
 /// # Errors

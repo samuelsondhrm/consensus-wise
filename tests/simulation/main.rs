@@ -1,4 +1,4 @@
-//! PIC1's deterministic scheduler; effects are recorded, never implicitly completed.
+//! Deterministic scheduler; effects are recorded, never implicitly completed.
 mod engine;
 mod membership;
 mod recovery;
