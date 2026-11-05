@@ -23,6 +23,8 @@ or KV dependency. There is no Raft library dependency.
 | Membership views  | effective_configuration(&Configuration, &[LogEntry]) -> &Configuration    |
 | Quorum            | has_quorum(&Configuration, &BTreeSet<NodeId>) -> bool                     |
 | Storage           | Storage::{recover, persist, publish_snapshot, read_snapshot}              |
+| Memory storage    | MemoryStorage::{new, fail_next, crash, written, synced}                   |
+| Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
 | Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
@@ -48,7 +50,8 @@ Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
 snapshot bytes, with chunks staged in core memory, so there is no staged handle type.
 Storage backends will be opened with the configured cluster and node identity and
-validate it against meta.json on recovery; no backend exists yet. One PersistBatch is one
+validate it against meta.json on recovery. A memory backend exists (see storage.md);
+the disk backend does not yet. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and
 publish_snapshot is the only compaction step.
 
@@ -65,8 +68,8 @@ writes. Local status() is an inspection API: exposing cluster_status over the
 network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
-UnavailableStorage and UnavailableStateMachine. Codec, transport, log lookup and
-replication APIs also fail explicitly. Their owning PICs must replace these stubs.
+UnavailableStorage and UnavailableStateMachine. Codec, transport and replication
+APIs also fail explicitly. Logical log lookup is implemented in raft-core log.rs. Their owning PICs must replace these stubs.
 The runtime never treats returned effect order as proof of completion. A Persist
 effect's ID must equal its batch ID and be correlated with Persisted; this execution
 and validation path is not implemented yet.

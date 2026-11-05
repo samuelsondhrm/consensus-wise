@@ -1,4 +1,9 @@
 //! Ordered storage worker API, executed off the async runtime.
+mod memory;
+pub mod wal;
+
+pub use memory::{Fault, MemoryStorage};
+
 use raft_types::{
     PersistBatch, RecoveredState, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt,
 };

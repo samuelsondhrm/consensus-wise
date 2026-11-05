@@ -10,6 +10,10 @@ workspace = true
 
 [dependencies]
 raft-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+raft-storage.workspace = true
 
 [[test]]
 name = "simulation"

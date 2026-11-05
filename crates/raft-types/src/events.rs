@@ -1,8 +1,8 @@
 use crate::{
     AppliedEntry, ClientRequest, ClientResponse, Configuration, CoreStatus, EffectId, LocalToken,
     LogEntry, LogIndex, LogicalTime, Millis, NodeId, PersistBatch, RequestKey, RpcId, RpcRequest,
-    RpcResponse, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt, Term, TimerGeneration,
-    TransportError,
+    RpcResponse, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt, Term,
+    TimerGeneration, TransportError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
