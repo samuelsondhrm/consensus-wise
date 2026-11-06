@@ -2,8 +2,8 @@
 use std::collections::BTreeMap;
 
 use raft_types::{
-    ApplyResult, ClientCommand, ClientResult, CommandLimits, LogIndex, LogPayload, Operation,
-    OperationResult, StateMachineSnapshot, Unsupported,
+    ApplyResult, ClientCommand, ClientResult, CommandLimits, DedupRecord, LogIndex, LogPayload,
+    Operation, OperationResult, RequestKey, StateMachineSnapshot, Unsupported,
 };
 
 /// Every variant means the command was never proposed.
@@ -24,6 +24,22 @@ pub enum ValidationError {
 pub enum ApplyError {
     #[error("expected log index {expected:?}, got {got:?}")]
     OutOfOrder { expected: LogIndex, got: LogIndex },
+    #[error(transparent)]
+    Unsupported(#[from] Unsupported),
+}
+
+/// Any variant means the current state was left unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RestoreError {
+    #[error("snapshot at {snapshot:?} would roll back state applied through {applied:?}")]
+    Stale {
+        snapshot: LogIndex,
+        applied: LogIndex,
+    },
+    #[error("snapshot repeats request key {0:?}")]
+    DuplicateRequestKey(RequestKey),
+    #[error("dedup record {0:?} does not match its payload key")]
+    MismatchedRequestKey(RequestKey),
     #[error(transparent)]
     Unsupported(#[from] Unsupported),
 }
@@ -73,10 +89,11 @@ pub trait StateMachine {
 
     /// # Errors
     /// Returns an error if snapshot validation or complete restoration fails.
-    fn restore_snapshot(&mut self, _snapshot: StateMachineSnapshot) -> Result<(), Unsupported> {
+    fn restore_snapshot(&mut self, _snapshot: StateMachineSnapshot) -> Result<(), RestoreError> {
         Err(Unsupported {
             feature: "state machine snapshot restore",
-        })
+        }
+        .into())
     }
 }
 
@@ -89,6 +106,7 @@ impl StateMachine for UnavailableStateMachine {}
 pub struct KvStateMachine {
     values: BTreeMap<String, String>,
     last_applied: LogIndex,
+    dedup: BTreeMap<RequestKey, DedupRecord>,
 }
 
 impl KvStateMachine {
@@ -194,6 +212,43 @@ impl StateMachine for KvStateMachine {
                 })
             }
         }
+    }
+
+    fn export_snapshot(&self) -> Result<StateMachineSnapshot, Unsupported> {
+        Ok(StateMachineSnapshot {
+            last_applied: self.last_applied,
+            values: self.values.clone(),
+            dedup: self.dedup.values().cloned().collect(),
+        })
+    }
+
+    fn restore_snapshot(&mut self, snapshot: StateMachineSnapshot) -> Result<(), RestoreError> {
+        if snapshot.last_applied < self.last_applied {
+            return Err(RestoreError::Stale {
+                snapshot: snapshot.last_applied,
+                applied: self.last_applied,
+            });
+        }
+        let mut dedup = BTreeMap::new();
+        for record in snapshot.dedup {
+            let payload_key = match &record.payload {
+                LogPayload::Client { key, .. } | LogPayload::ConfigChange { key, .. } => Some(key),
+                LogPayload::Noop => None,
+            };
+            if payload_key != Some(&record.key) {
+                return Err(RestoreError::MismatchedRequestKey(record.key));
+            }
+            if dedup.contains_key(&record.key) {
+                return Err(RestoreError::DuplicateRequestKey(record.key));
+            }
+            dedup.insert(record.key.clone(), record);
+        }
+        *self = Self {
+            values: snapshot.values,
+            last_applied: snapshot.last_applied,
+            dedup,
+        };
+        Ok(())
     }
 }
 
@@ -467,6 +522,118 @@ mod tests {
         assert!(matches!(
             UnavailableStateMachine.validate(&transaction_of(1), &CommandLimits::default()),
             Err(ValidationError::Unsupported(_))
+        ));
+    }
+
+    fn record(client_id: &str, request_id: &str) -> DedupRecord {
+        let key = RequestKey {
+            client_id: client_id.into(),
+            request_id: request_id.into(),
+        };
+        DedupRecord {
+            key: key.clone(),
+            payload: LogPayload::Client {
+                key,
+                command: ClientCommand::Single(append("k", "x")),
+            },
+            result: ApplyResult::Client(ClientResult::Single(OperationResult::Ok {})),
+        }
+    }
+
+    fn snapshot(last_applied: u64, dedup: Vec<DedupRecord>) -> StateMachineSnapshot {
+        StateMachineSnapshot {
+            last_applied: LogIndex(last_applied),
+            values: BTreeMap::from([("k".to_owned(), "v".to_owned())]),
+            dedup,
+        }
+    }
+
+    #[test]
+    fn snapshot_round_trip_restores_state_and_index() {
+        let mut source = KvStateMachine::default();
+        assert_eq!(
+            run(&mut source, set("a", "1")),
+            Some(OperationResult::Ok {})
+        );
+        assert_eq!(
+            run(&mut source, append("a", "2")),
+            Some(OperationResult::Ok {})
+        );
+        let exported = source.export_snapshot();
+        assert_eq!(exported.as_ref().map(|s| s.last_applied), Ok(LogIndex(2)));
+
+        let mut restored = KvStateMachine::default();
+        assert_eq!(exported.map(|s| restored.restore_snapshot(s)), Ok(Ok(())));
+        assert_eq!(restored.query(&get("a")), Ok(value("12")));
+        assert_eq!(
+            run(&mut restored, append("a", "3")),
+            Some(OperationResult::Ok {})
+        );
+        assert_eq!(restored.last_applied, LogIndex(3));
+    }
+
+    #[test]
+    fn snapshot_encoding_is_deterministic_and_dedup_sorted() {
+        let mut first = KvStateMachine::default();
+        let mut second = KvStateMachine::default();
+        let records = vec![record("b", "1"), record("a", "2"), record("a", "10")];
+        let reversed = records.iter().rev().cloned().collect();
+        assert_eq!(first.restore_snapshot(snapshot(5, records)), Ok(()));
+        assert_eq!(second.restore_snapshot(snapshot(5, reversed)), Ok(()));
+
+        let first = first.export_snapshot();
+        let keys: Option<Vec<RequestKey>> = first
+            .as_ref()
+            .ok()
+            .map(|s| s.dedup.iter().map(|r| r.key.clone()).collect());
+        assert_eq!(
+            keys,
+            Some(vec![
+                record("a", "10").key,
+                record("a", "2").key,
+                record("b", "1").key
+            ])
+        );
+        let encode = |s: &StateMachineSnapshot| serde_json::to_vec(s).ok();
+        assert_eq!(
+            first.as_ref().ok().and_then(encode),
+            second.export_snapshot().as_ref().ok().and_then(encode)
+        );
+    }
+
+    #[test]
+    fn restore_rejects_invalid_snapshots_without_changing_state() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(kv.restore_snapshot(snapshot(5, vec![])), Ok(()));
+
+        assert_eq!(
+            kv.restore_snapshot(snapshot(4, vec![])),
+            Err(RestoreError::Stale {
+                snapshot: LogIndex(4),
+                applied: LogIndex(5)
+            })
+        );
+        assert_eq!(
+            kv.restore_snapshot(snapshot(6, vec![record("a", "1"), record("a", "1")])),
+            Err(RestoreError::DuplicateRequestKey(record("a", "1").key))
+        );
+        let mut mismatched = record("a", "1");
+        mismatched.key = record("b", "1").key;
+        assert_eq!(
+            kv.restore_snapshot(snapshot(6, vec![mismatched])),
+            Err(RestoreError::MismatchedRequestKey(record("b", "1").key))
+        );
+        assert_eq!(kv.last_applied, LogIndex(5));
+        assert!(kv.dedup.is_empty());
+    }
+
+    #[test]
+    fn unavailable_snapshot_is_not_success() {
+        let mut kv = UnavailableStateMachine;
+        assert!(kv.export_snapshot().is_err());
+        assert!(matches!(
+            kv.restore_snapshot(StateMachineSnapshot::default()),
+            Err(RestoreError::Unsupported(_))
         ));
     }
 }
