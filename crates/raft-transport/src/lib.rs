@@ -1,4 +1,4 @@
-//! PIC4 owns envelope validation, bounded framing and network I/O.
+//! Envelope validation, bounded framing and network I/O.
 pub mod codec;
 pub mod protocol;
 

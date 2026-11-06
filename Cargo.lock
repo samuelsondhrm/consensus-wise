@@ -166,7 +166,9 @@ dependencies = [
 name = "raft-core"
 version = "0.1.0"
 dependencies = [
+ "raft-storage",
  "raft-types",
+ "thiserror",
 ]
 
 [[package]]
@@ -195,6 +197,7 @@ name = "raft-storage"
 version = "0.1.0"
 dependencies = [
  "raft-types",
+ "serde_json",
 ]
 
 [[package]]

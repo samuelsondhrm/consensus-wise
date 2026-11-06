@@ -1,8 +1,7 @@
-//! Client entry point; command grammar and retries belong to PIC3.
 use clap::Parser;
 
 #[derive(Debug, Parser)]
-#[command(about = "Raft KV client (scaffold; requests unavailable)")]
+#[command(about = "Raft KV client (requests unavailable)")]
 struct Args {
     /// Seed server address; repeat for discovery.
     #[arg(long, required = true)]

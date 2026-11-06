@@ -1,9 +1,8 @@
-//! Server entry point; runtime implementation belongs to PIC4.
 use clap::Parser;
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-#[command(about = "Raft KV server (scaffold; service unavailable)")]
+#[command(about = "Raft KV server (service unavailable)")]
 struct Args {
     /// Node configuration file.
     #[arg(long)]

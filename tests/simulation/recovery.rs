@@ -94,3 +94,43 @@ fn storage_failure_stops_node_without_followup_effects() -> Result<(), Box<dyn s
     );
     Ok(())
 }
+
+#[test]
+fn core_recovers_from_memory_storage_after_crash() -> Result<(), Box<dyn std::error::Error>> {
+    use raft_storage::{Fault, MemoryStorage, Storage};
+    use raft_types::{HardState, PersistBatch};
+
+    let mut storage = MemoryStorage::new(recovered()?.initial_configuration);
+    storage.persist(&PersistBatch {
+        effect_id: EffectId(1),
+        hard_state: Some(HardState {
+            current_term: Term(3),
+            voted_for: Some(node("n2")?),
+        }),
+        truncate_from: None,
+        entries: vec![LogEntry {
+            index: LogIndex(1),
+            term: Term(3),
+            payload: LogPayload::Noop,
+        }],
+    })?;
+    storage.fail_next(Fault::Sync);
+    let lost = PersistBatch {
+        effect_id: EffectId(2),
+        hard_state: None,
+        truncate_from: None,
+        entries: vec![LogEntry {
+            index: LogIndex(2),
+            term: Term(3),
+            payload: LogPayload::Noop,
+        }],
+    };
+    assert!(storage.persist(&lost).is_err());
+    storage.crash();
+    let state = storage.recover()?;
+    assert_eq!(state.log.len(), 1);
+    let status = core(state)?.status();
+    assert_eq!(status.term, Term(3));
+    assert_eq!(status.commit_index, LogIndex(0));
+    Ok(())
+}

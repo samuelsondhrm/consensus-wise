@@ -1,8 +1,11 @@
+use serde::{Deserialize, Serialize};
+
 use crate::{
     Configuration, EffectId, HardState, LogEntry, LogIndex, SnapshotMeta, StateMachineSnapshot,
 };
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Serialized as the payload of exactly one WAL record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PersistBatch {
     pub effect_id: EffectId,
     pub hard_state: Option<HardState>,
@@ -36,9 +39,6 @@ pub struct RecoveredState {
     pub initial_configuration: Configuration,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StagedSnapshotHandle(pub String);
-
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StorageError {
     #[error("unsupported storage operation: {0}")]
@@ -47,6 +47,8 @@ pub enum StorageError {
     Io(String),
     #[error("storage corruption: {0}")]
     Corruption(String),
+    #[error("invalid persist batch: {0}")]
+    InvalidBatch(String),
     #[error("log index {0:?} has been compacted")]
     Compacted(LogIndex),
 }

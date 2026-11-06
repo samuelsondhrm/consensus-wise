@@ -1,9 +1,9 @@
-//! PIC4 owns the actor, configuration loading and ordered effect execution.
+//! Actor, configuration loading and ordered effect execution.
 use raft_types::{Effect, Unsupported};
 use std::path::Path;
 
 /// # Errors
-/// Always reports unsupported until PIC4 supplies startup and runtime wiring.
+/// Always reports unsupported; startup and runtime wiring do not exist.
 pub fn run(_config_path: &Path) -> Result<(), Unsupported> {
     Err(Unsupported {
         feature: "server runtime",
