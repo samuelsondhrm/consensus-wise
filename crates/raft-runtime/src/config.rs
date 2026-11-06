@@ -194,6 +194,12 @@ impl NodeConfig {
                 "must be nonzero",
             ));
         }
+        if limits.actor_channel_capacity > tokio::sync::Semaphore::MAX_PERMITS {
+            return Err(invalid(
+                "limits.actor_channel_capacity",
+                "exceeds the Tokio bounded-channel capacity limit",
+            ));
+        }
         if u32::try_from(limits.max_frame_bytes).is_err() {
             return Err(invalid(
                 "limits.max_frame_bytes",

@@ -400,6 +400,18 @@ fn base64_size_arithmetic_cannot_overflow() -> TestResult {
 }
 
 #[test]
+fn channel_capacity_above_tokio_limit_is_rejected() -> TestResult {
+    let mut config = example()?;
+    replace(
+        &mut config,
+        "/limits/actor_channel_capacity",
+        json!(usize::MAX),
+    )?;
+    invalid(&config, "limits.actor_channel_capacity")?;
+    Ok(())
+}
+
+#[test]
 fn exact_payload_budget_and_base64_padding_boundaries_are_enforced() -> TestResult {
     let mut config = NodeConfig::from_json(EXAMPLE.as_bytes())?;
     let reserve = serde_json::to_vec(&config.initial_configuration)?.len() + 4096;

@@ -1,5 +1,6 @@
 //! Actor, configuration loading and ordered effect execution.
 pub mod config;
+pub mod storage_worker;
 
 use raft_types::{Effect, Unsupported};
 use std::path::Path;

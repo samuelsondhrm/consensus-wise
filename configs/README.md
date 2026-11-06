@@ -69,7 +69,8 @@ connection limits are not part of the current schema and remain future work.
 
 All numeric limits and durations must be positive. `max_frame_bytes` must fit the
 u32 length prefix. The field measures JSON payload bytes, excluding the four-byte
-prefix.
+prefix. `actor_channel_capacity` must not exceed Tokio's semaphore permit limit,
+which bounds the storage worker's command and completion channels.
 
 To avoid admitting payload limits that leave no space for their envelopes, this
 loader uses the following conservative configuration policy:

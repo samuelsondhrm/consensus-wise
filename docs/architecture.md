@@ -28,6 +28,7 @@ or KV dependency. There is no Raft library dependency.
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
+| Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
 | Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
 
@@ -79,8 +80,9 @@ APIs also fail explicitly. The bounded request/response frame codec is implement
 (see [transport.md](transport.md)). Logical log lookup is implemented in raft-core
 log.rs. Their owning PICs must replace the remaining stubs.
 The runtime never treats returned effect order as proof of completion. A Persist
-effect's ID must equal its batch ID and be correlated with Persisted; this execution
-and validation path is not implemented yet.
+effect's ID must equal its batch ID and be correlated with Persisted. The ordered
+storage worker implements execution and ID validation (see
+[storage-worker.md](storage-worker.md)); actor effect dispatch is not implemented yet.
 
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
