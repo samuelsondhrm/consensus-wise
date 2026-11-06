@@ -1,8 +1,8 @@
-# Initial scaffold architecture
+# Architecture and implementation boundaries
 
-Status: PIC1 scaffold only, following the team's agreed task allocation.
-This document describes implemented interfaces and their handoff limits;
-it does not claim a working Raft cluster.
+The core remains follower-only; the bounded frame codec is implemented, while TCP
+and runtime wiring remain unavailable. This document describes implemented
+interfaces and their limits; it does not claim a working Raft cluster.
 
 ## Dependency direction
 
@@ -68,17 +68,20 @@ writes. Local status() is an inspection API: exposing cluster_status over the
 network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
-UnavailableStorage and UnavailableStateMachine. Codec, transport and replication
-APIs also fail explicitly. Logical log lookup is implemented in raft-core log.rs. Their owning PICs must replace these stubs.
+UnavailableStorage and UnavailableStateMachine. TCP transport and replication
+APIs also fail explicitly. The bounded request/response frame codec is implemented
+(see [transport.md](transport.md)). Logical log lookup is implemented in raft-core
+log.rs. Their owning PICs must replace the remaining stubs.
 The runtime never treats returned effect order as proof of completion. A Persist
 effect's ID must equal its batch ID and be correlated with Persisted; this execution
 and validation path is not implemented yet.
 
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
-validation and serialized format before implementing persistence. Wire DTO decoding
-alone does not validate version, bounds, request IDs or application admission; PIC4's
-codec and PIC3's validation remain unavailable.
+validation and serialized format before implementing persistence. The frame codec
+validates wire version, payload bounds and UTF-8/JSON envelopes. Request identity
+and application admission validation remain separate from framing; decoding a
+request is not evidence that it can be proposed or applied.
 
 ## Simulator use
 
