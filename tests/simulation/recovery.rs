@@ -46,7 +46,7 @@ fn recovery_keeps_suffix_uncommitted_and_restores_snapshot_membership()
             resulting_configuration: effective.clone(),
         },
     });
-    let status = core(state)?.status();
+    let status = core(state)?.status()?;
     assert_eq!(status.role, Role::Follower);
     assert_eq!(status.term, Term(7));
     assert_eq!(
@@ -66,11 +66,23 @@ fn durable_suffix_without_snapshot_is_not_committed() -> Result<(), Box<dyn std:
         term: Term(1),
         payload: LogPayload::Noop,
     });
-    let status = core(state)?.status();
+    let status = core(state)?.status()?;
     assert_eq!(
         (status.commit_index, status.last_applied),
         (LogIndex(0), LogIndex(0))
     );
+    Ok(())
+}
+
+#[test]
+fn recovery_rejects_gaps_in_the_durable_suffix() -> Result<(), Box<dyn std::error::Error>> {
+    let mut state = recovered()?;
+    state.log.push(LogEntry {
+        index: LogIndex(2),
+        term: Term(1),
+        payload: LogPayload::Noop,
+    });
+    assert!(core(state).is_err());
     Ok(())
 }
 
@@ -129,7 +141,7 @@ fn core_recovers_from_memory_storage_after_crash() -> Result<(), Box<dyn std::er
     storage.crash();
     let state = storage.recover()?;
     assert_eq!(state.log.len(), 1);
-    let status = core(state)?.status();
+    let status = core(state)?.status()?;
     assert_eq!(status.term, Term(3));
     assert_eq!(status.commit_index, LogIndex(0));
     Ok(())

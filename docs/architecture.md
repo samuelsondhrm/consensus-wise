@@ -16,9 +16,9 @@ or KV dependency. There is no Raft library dependency.
 
 | Surface           | Signature / location                                                      |
 | ----------------- | ------------------------------------------------------------------------- |
-| Core construction | RaftCore::new(RecoveredState, CoreConfig) -> RaftCore                     |
+| Core construction | RaftCore::new(RecoveredState, CoreConfig) -> Result<RaftCore, LogError>  |
 | Core input        | RaftCore::step(RaftEvent) -> Vec<Effect>                                  |
-| Local status      | RaftCore::status() -> CoreStatus                                          |
+| Local status      | RaftCore::status() -> Result<CoreStatus, LogError>                        |
 | Timer input       | ElectionTimer { generation: TimerGeneration, deadline: LogicalTime }      |
 | Membership views  | effective_configuration(&Configuration, &[LogEntry]) -> &Configuration    |
 | Quorum            | has_quorum(&Configuration, &BTreeSet<NodeId>) -> bool                     |
@@ -45,6 +45,11 @@ Core starts as follower with unknown leader, recovered term/vote and commit/appl
 at the snapshot boundary (zero without a snapshot). A retained durable suffix is
 not automatically committed. Effective membership comes from its latest config
 entry; committed membership initially comes from the snapshot or initial config.
+
+Live core state owns hard state and the logical `Log`, not the recovery bundle.
+Status derives effective membership from `Log::effective_configuration()` and
+committed membership from `Log::configuration_at(commit_index)`. Construction
+and status lookups propagate `LogError` rather than substituting a configuration.
 
 Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete

@@ -90,7 +90,7 @@ fn stale_or_early_timer_cannot_trigger_work() -> Result<(), Box<dyn std::error::
             Vec::<Effect>::new()
         );
     }
-    assert_eq!(raft.status().term, raft_types::Term(0));
+    assert_eq!(raft.status()?.term, raft_types::Term(0));
     Ok(())
 }
 
