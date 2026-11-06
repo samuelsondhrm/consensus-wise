@@ -271,3 +271,206 @@ fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raft_types::{ClientError, ErrorCode, Outcome};
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    fn parse(words: &[&str]) -> Result<Args, clap::Error> {
+        Args::try_parse_from(["raft-cli", "--node", "a:1"].iter().chain(words))
+    }
+
+    fn with_identity(words: &[&str]) -> Result<Args, clap::Error> {
+        parse(&[&["--client-id", "c", "--request-id", "7"], words].concat())
+    }
+
+    fn key() -> RequestKey {
+        RequestKey {
+            client_id: "c".into(),
+            request_id: "7".into(),
+        }
+    }
+
+    #[test]
+    fn render_matches_assignment_output() {
+        assert_eq!(render(&OperationResult::Pong {}), "PONG");
+        assert_eq!(render(&OperationResult::Ok {}), "OK");
+        assert_eq!(render(&OperationResult::Value(String::new())), r#""""#);
+        assert_eq!(
+            render(&OperationResult::Value("SISTER".into())),
+            r#""SISTER""#
+        );
+        assert_eq!(
+            render(&OperationResult::Value(r#"a"b"#.into())),
+            r#""a\"b""#
+        );
+        assert_eq!(
+            render(&OperationResult::Value("日本🍣".into())),
+            r#""日本🍣""#
+        );
+        assert_eq!(render(&OperationResult::Length(3)), "3");
+    }
+
+    #[test]
+    fn execute_builds_single_command_and_accepts_strlen_alias() -> TestResult {
+        for spelling in ["strln", "strlen"] {
+            assert_eq!(
+                with_identity(&["execute", spelling, "k"])?.request()?,
+                Request::Execute {
+                    key: key(),
+                    command: ClientCommand::Single(Operation::Strlen { key: "k".into() }),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn values_may_be_empty_or_start_with_a_hyphen() -> TestResult {
+        for value in ["", "-5"] {
+            assert_eq!(
+                with_identity(&["execute", "append", "k", value])?.request()?,
+                Request::Execute {
+                    key: key(),
+                    command: ClientCommand::Single(Operation::Append {
+                        key: "k".into(),
+                        value: value.into(),
+                    }),
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn bad_arity_and_invalid_arguments_are_rejected() {
+        for words in [
+            &["execute", "get"][..],
+            &["execute", "set", "k"],
+            &["execute", "get", "a", "b"],
+            &["execute", "ping", "extra"],
+            &["execute", "incr", "k"],
+            &["--client-id", "c", "execute", "ping"],
+            &["--client-id", "c", "--request-id", "x", "execute", "ping"],
+            &["--client-id", "c", "--request-id", "-1", "execute", "ping"],
+            &["member", "add", "", "b:2"],
+            &["member", "remove"],
+            &["transaction"],
+        ] {
+            assert!(parse(words).is_err(), "accepted {words:?}");
+        }
+        assert!(Args::try_parse_from(["raft-cli", "execute", "ping"]).is_err());
+    }
+
+    #[test]
+    fn mutating_requests_need_an_identity() -> TestResult {
+        assert!(parse(&["execute", "ping"])?.request().is_err());
+        assert!(parse(&["member", "remove", "n1"])?.request().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn read_only_admin_requests_need_no_identity() -> TestResult {
+        assert_eq!(
+            parse(&["request-log", "--from", "4", "--limit", "10"])?.request()?,
+            Request::RequestLog {
+                from_index: Some(LogIndex(4)),
+                limit: Some(10),
+            }
+        );
+        assert_eq!(
+            parse(&["cluster-status"])?.request()?,
+            Request::ClusterStatus {}
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn member_commands_carry_identity_and_node() -> TestResult {
+        let node_id = NodeId::try_from("n5".to_owned())?;
+        assert_eq!(
+            with_identity(&["member", "add", "n5", "n5:7005"])?.request()?,
+            Request::AddMember {
+                key: key(),
+                node_id: node_id.clone(),
+                address: "n5:7005".into(),
+            }
+        );
+        assert_eq!(
+            with_identity(&["member", "remove", "n5"])?.request()?,
+            Request::RemoveMember {
+                key: key(),
+                node_id
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn transaction_file_requires_operations_field() -> TestResult {
+        let file: TransactionFile = serde_json::from_str(
+            r#"{"operations":[{"set":{"key":"a","value":"1"}},{"strlen":{"key":"a"}}]}"#,
+        )?;
+        assert_eq!(
+            file.operations,
+            vec![
+                Operation::Set {
+                    key: "a".into(),
+                    value: "1".into(),
+                },
+                Operation::Strlen { key: "a".into() },
+            ]
+        );
+        for invalid in [
+            r#"{"ops":[]}"#,
+            "{}",
+            r#"{"operations":[{"incr":{"key":"a"}}]}"#,
+            r#"{"operations":[{"get":{}}]}"#,
+            r#"[{"ping":{}}]"#,
+        ] {
+            assert!(
+                serde_json::from_str::<TransactionFile>(invalid).is_err(),
+                "accepted {invalid}"
+            );
+        }
+        assert!(read_transaction(&PathBuf::from("missing-transaction.json")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn only_applied_results_exit_successfully() {
+        assert_eq!(
+            report(Response::Ok {
+                result: ResponseResult::Client(ClientSuccess::Execution(
+                    ClientResult::Transaction(vec![
+                        OperationResult::Ok {},
+                        OperationResult::Value("12".into())
+                    ])
+                )),
+            }),
+            ExitCode::SUCCESS
+        );
+        assert_eq!(
+            report(Response::NotLeader {
+                leader_id: None,
+                leader_address: None,
+                retryable: true,
+            }),
+            ExitCode::FAILURE
+        );
+        assert_eq!(
+            report(Response::Error {
+                error: ClientError {
+                    code: ErrorCode::Timeout,
+                    message: "deadline expired".into(),
+                    retryable: true,
+                    outcome: Outcome::Unknown,
+                },
+            }),
+            ExitCode::FAILURE
+        );
+    }
+}
