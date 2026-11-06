@@ -26,7 +26,7 @@ pub fn recovered() -> Result<RecoveredState, EmptyNodeId> {
     })
 }
 
-pub fn core(recovered: RecoveredState) -> Result<RaftCore, EmptyNodeId> {
+pub fn core(recovered: RecoveredState) -> Result<RaftCore, Box<dyn std::error::Error>> {
     Ok(RaftCore::new(
         recovered,
         CoreConfig {
@@ -36,5 +36,5 @@ pub fn core(recovered: RecoveredState) -> Result<RaftCore, EmptyNodeId> {
                 deadline: LogicalTime(900),
             },
         },
-    ))
+    )?)
 }

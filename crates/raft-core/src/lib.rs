@@ -8,6 +8,7 @@ pub mod state;
 pub use raft_types::{CoreStatus, Effect, RaftEvent};
 pub use state::CoreConfig;
 
+use log::LogError;
 use raft_types::{ClientResponse, TimerKind};
 use state::State;
 
@@ -21,17 +22,23 @@ pub struct RaftCore {
 impl RaftCore {
     /// Accepts storage-validated recovery, including a fully restored snapshot payload.
     /// A durable suffix is not evidence of commitment.
-    #[must_use]
-    pub fn new(recovered: raft_types::RecoveredState, config: CoreConfig) -> Self {
-        Self {
-            state: State::new(recovered),
+    ///
+    /// # Errors
+    /// Rejects a recovered log suffix that is not contiguous with its boundary.
+    pub fn new(
+        recovered: raft_types::RecoveredState,
+        config: CoreConfig,
+    ) -> Result<Self, LogError> {
+        Ok(Self {
+            state: State::new(recovered)?,
             config,
             stopped: false,
-        }
+        })
     }
 
-    #[must_use]
-    pub fn status(&self) -> CoreStatus {
+    /// # Errors
+    /// Returns a log lookup error if the commit index is outside the retained log.
+    pub fn status(&self) -> Result<CoreStatus, LogError> {
         self.state.status()
     }
 
@@ -44,7 +51,7 @@ impl RaftCore {
         match event {
             RaftEvent::ClientReceived { local_token, .. } => vec![Effect::ReplyClient {
                 local_token,
-                response: ClientResponse::NotLeader(self.status().leader_hint),
+                response: ClientResponse::NotLeader(raft_types::LeaderHint::default()),
             }],
             RaftEvent::ClientExpired { .. } => Vec::new(),
             RaftEvent::TimerFired {
