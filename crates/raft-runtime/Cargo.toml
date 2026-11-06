@@ -14,9 +14,9 @@ raft-core.workspace = true
 raft-storage.workspace = true
 kv-state-machine.workspace = true
 raft-transport.workspace = true
-
-[dev-dependencies]
+serde.workspace = true
 serde_json.workspace = true
+thiserror.workspace = true
 
 [[test]]
 name = "integration"

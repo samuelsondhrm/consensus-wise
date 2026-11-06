@@ -27,6 +27,7 @@ or KV dependency. There is no Raft library dependency.
 | Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
+| Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
 | Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
 
@@ -87,6 +88,11 @@ validation and serialized format before implementing persistence. The frame code
 validates wire version, payload bounds and UTF-8/JSON envelopes. Request identity
 and application admission validation remain separate from framing; decoding a
 request is not evidence that it can be proposed or applied.
+
+Runtime configuration loading and validation are implemented independently of
+the actor (see [configuration](../configs/README.md)). The server validates its
+configuration before startup; `--check-config` exits after that validation without
+opening sockets or modifying data. Actual runtime startup remains unavailable.
 
 ## Simulator use
 

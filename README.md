@@ -55,7 +55,7 @@ cargo run -p raft-server --locked -- --help
 cargo run -p raft-cli --locked -- --help
 ```
 
-The scaffold accepts a server configuration path and a client seed address:
+The binaries accept a server configuration path and a client seed address:
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json
@@ -63,8 +63,15 @@ cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --requ
 ```
 
 Both invocations currently exit with an explicit unsupported error. The
-configuration file is a template; these commands do not yet start a cluster or
-execute a KV request.
+configuration file can be validated independently; these commands do not yet
+start a cluster or execute a KV request:
+
+```sh
+cargo run -p raft-server --locked -- --config configs/node.example.json --check-config
+```
+
+This check-only command exits successfully for valid configuration without
+starting the runtime. See [configuration](configs/README.md) for validation rules.
 
 ### Tests and checks
 

@@ -184,7 +184,9 @@ dependencies = [
  "raft-storage",
  "raft-transport",
  "raft-types",
+ "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
