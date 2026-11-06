@@ -19,6 +19,15 @@ pub enum ValidationError {
     Unsupported(#[from] Unsupported),
 }
 
+/// Any variant means the entry was not applied and the node must stop.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApplyError {
+    #[error("expected log index {expected:?}, got {got:?}")]
+    OutOfOrder { expected: LogIndex, got: LogIndex },
+    #[error(transparent)]
+    Unsupported(#[from] Unsupported),
+}
+
 pub trait StateMachine {
     /// # Errors
     /// Rejects unsupported or invalid commands before proposal.
@@ -34,15 +43,16 @@ pub trait StateMachine {
     }
 
     /// # Errors
-    /// Returns an error if complete atomic application is unavailable.
+    /// Returns an error if the entry is not the next contiguous index or apply is unavailable.
     fn apply(
         &mut self,
         _index: LogIndex,
         _payload: &LogPayload,
-    ) -> Result<ApplyResult, Unsupported> {
+    ) -> Result<ApplyResult, ApplyError> {
         Err(Unsupported {
             feature: "state machine apply",
-        })
+        }
+        .into())
     }
 
     /// # Errors
@@ -78,6 +88,7 @@ impl StateMachine for UnavailableStateMachine {}
 #[derive(Debug, Default)]
 pub struct KvStateMachine {
     values: BTreeMap<String, String>,
+    last_applied: LogIndex,
 }
 
 impl KvStateMachine {
@@ -138,29 +149,38 @@ impl StateMachine for KvStateMachine {
         Ok(())
     }
 
-    fn apply(
-        &mut self,
-        _index: LogIndex,
-        payload: &LogPayload,
-    ) -> Result<ApplyResult, Unsupported> {
+    fn apply(&mut self, index: LogIndex, payload: &LogPayload) -> Result<ApplyResult, ApplyError> {
+        let expected = LogIndex(self.last_applied.0.saturating_add(1));
+        if index != expected {
+            return Err(ApplyError::OutOfOrder {
+                expected,
+                got: index,
+            });
+        }
         // shortcut: retries are not deduplicated yet, add the request-result cache before wiring apply to the log.
-        match payload {
+        let result = match payload {
+            LogPayload::Noop => ApplyResult::Noop,
             LogPayload::Client {
                 command: ClientCommand::Single(operation),
                 ..
-            } => Ok(ApplyResult::Client(ClientResult::Single(
-                self.execute(operation),
-            ))),
+            } => ApplyResult::Client(ClientResult::Single(self.execute(operation))),
+            // Operations cannot fail and apply holds &mut self, so applying in place is all-or-nothing.
             LogPayload::Client {
-                command: ClientCommand::Transaction(_),
+                command: ClientCommand::Transaction(operations),
                 ..
-            } => Err(Unsupported {
-                feature: "transaction apply",
-            }),
-            LogPayload::Noop | LogPayload::ConfigChange { .. } => Err(Unsupported {
-                feature: "metadata entry apply",
-            }),
-        }
+            } => ApplyResult::Client(ClientResult::Transaction(
+                operations
+                    .iter()
+                    .map(|operation| self.execute(operation))
+                    .collect(),
+            )),
+            LogPayload::ConfigChange {
+                resulting_configuration,
+                ..
+            } => ApplyResult::Configuration(resulting_configuration.clone()),
+        };
+        self.last_applied = index;
+        Ok(result)
     }
 
     fn query(&self, operation: &Operation) -> Result<OperationResult, Unsupported> {
@@ -180,20 +200,27 @@ impl StateMachine for KvStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use raft_types::RequestKey;
+    use raft_types::{Configuration, ConfigurationChange, EmptyNodeId, NodeId, RequestKey};
 
-    fn single(operation: Operation) -> LogPayload {
+    fn client(command: ClientCommand) -> LogPayload {
         LogPayload::Client {
             key: RequestKey {
                 client_id: "test".into(),
                 request_id: "1".into(),
             },
-            command: ClientCommand::Single(operation),
+            command,
         }
     }
 
+    fn apply_next(
+        kv: &mut KvStateMachine,
+        payload: &LogPayload,
+    ) -> Result<ApplyResult, ApplyError> {
+        kv.apply(LogIndex(kv.last_applied.0 + 1), payload)
+    }
+
     fn run(kv: &mut KvStateMachine, operation: Operation) -> Option<OperationResult> {
-        match kv.apply(LogIndex(1), &single(operation)) {
+        match apply_next(kv, &client(ClientCommand::Single(operation))) {
             Ok(ApplyResult::Client(ClientResult::Single(result))) => Some(result),
             _ => None,
         }
@@ -300,18 +327,84 @@ mod tests {
     }
 
     #[test]
-    fn unimplemented_payloads_never_report_success() {
+    fn transaction_applies_in_order_with_read_your_writes() {
         let mut kv = KvStateMachine::default();
-        let transaction = LogPayload::Client {
-            key: RequestKey {
-                client_id: "test".into(),
-                request_id: "2".into(),
-            },
-            command: ClientCommand::Transaction(vec![set("k", "v")]),
+        let batch = client(ClientCommand::Transaction(vec![
+            set("a", "1"),
+            append("a", "2"),
+            get("a"),
+            Operation::Ping {},
+            strln("a"),
+            del("a"),
+            get("a"),
+        ]));
+        assert_eq!(
+            apply_next(&mut kv, &batch),
+            Ok(ApplyResult::Client(ClientResult::Transaction(vec![
+                OperationResult::Ok {},
+                OperationResult::Ok {},
+                value("12"),
+                OperationResult::Pong {},
+                OperationResult::Length(2),
+                value("12"),
+                value(""),
+            ])))
+        );
+        assert_eq!(kv.last_applied, LogIndex(1));
+    }
+
+    #[test]
+    fn metadata_entries_advance_index_without_touching_values() -> Result<(), EmptyNodeId> {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, set("k", "v")), Some(OperationResult::Ok {}));
+        assert_eq!(
+            apply_next(&mut kv, &LogPayload::Noop),
+            Ok(ApplyResult::Noop)
+        );
+        let configuration = Configuration {
+            index: LogIndex(3),
+            voters: BTreeMap::new(),
         };
-        assert!(kv.apply(LogIndex(2), &transaction).is_err());
-        assert!(kv.apply(LogIndex(3), &LogPayload::Noop).is_err());
-        assert_eq!(kv.query(&get("k")), Ok(value("")));
+        let change = LogPayload::ConfigChange {
+            key: RequestKey {
+                client_id: "admin".into(),
+                request_id: "1".into(),
+            },
+            change: ConfigurationChange::Remove {
+                node_id: NodeId::try_from("n1".to_owned())?,
+            },
+            resulting_configuration: configuration.clone(),
+        };
+        assert_eq!(
+            apply_next(&mut kv, &change),
+            Ok(ApplyResult::Configuration(configuration))
+        );
+        assert_eq!(kv.last_applied, LogIndex(3));
+        assert_eq!(kv.query(&get("k")), Ok(value("v")));
+        Ok(())
+    }
+
+    #[test]
+    fn apply_rejects_gaps_and_replays_without_mutating() {
+        let mut kv = KvStateMachine::default();
+        let entry = client(ClientCommand::Single(append("k", "x")));
+        assert_eq!(
+            kv.apply(LogIndex(2), &entry),
+            Err(ApplyError::OutOfOrder {
+                expected: LogIndex(1),
+                got: LogIndex(2)
+            })
+        );
+        assert!(kv.apply(LogIndex(1), &entry).is_ok());
+        assert_eq!(
+            kv.apply(LogIndex(1), &entry),
+            Err(ApplyError::OutOfOrder {
+                expected: LogIndex(2),
+                got: LogIndex(1)
+            })
+        );
+        assert_eq!(kv.query(&get("k")), Ok(value("x")));
+        assert_eq!(kv.last_applied, LogIndex(1));
     }
 
     fn validate(command: &ClientCommand) -> Result<(), ValidationError> {
