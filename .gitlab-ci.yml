@@ -18,6 +18,8 @@ stages:
 
 workspace:
   stage: check
+  tags:
+    - linux
   script:
     - rustup component add rustfmt clippy
     - ./scripts/check.sh
