@@ -6,6 +6,19 @@ use raft_types::{
     OperationResult, StateMachineSnapshot, Unsupported,
 };
 
+/// Every variant means the command was never proposed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ValidationError {
+    #[error("transaction has {operations} operations; allowed range is 1 to {max}")]
+    TransactionSize { operations: usize, max: usize },
+    #[error("command is {bytes} bytes when serialized; limit is {max}")]
+    PayloadTooLarge { bytes: usize, max: usize },
+    #[error("command cannot be serialized: {0}")]
+    Encoding(String),
+    #[error(transparent)]
+    Unsupported(#[from] Unsupported),
+}
+
 pub trait StateMachine {
     /// # Errors
     /// Rejects unsupported or invalid commands before proposal.
@@ -13,10 +26,11 @@ pub trait StateMachine {
         &self,
         _command: &ClientCommand,
         _limits: &CommandLimits,
-    ) -> Result<(), Unsupported> {
+    ) -> Result<(), ValidationError> {
         Err(Unsupported {
             feature: "command validation",
-        })
+        }
+        .into())
     }
 
     /// # Errors
@@ -99,6 +113,31 @@ impl KvStateMachine {
 }
 
 impl StateMachine for KvStateMachine {
+    fn validate(
+        &self,
+        command: &ClientCommand,
+        limits: &CommandLimits,
+    ) -> Result<(), ValidationError> {
+        if let ClientCommand::Transaction(operations) = command
+            && (operations.is_empty() || operations.len() > limits.max_transaction_operations)
+        {
+            return Err(ValidationError::TransactionSize {
+                operations: operations.len(),
+                max: limits.max_transaction_operations,
+            });
+        }
+        let bytes = serde_json::to_vec(command)
+            .map_err(|error| ValidationError::Encoding(error.to_string()))?
+            .len();
+        if bytes > limits.max_payload_bytes {
+            return Err(ValidationError::PayloadTooLarge {
+                bytes,
+                max: limits.max_payload_bytes,
+            });
+        }
+        Ok(())
+    }
+
     fn apply(
         &mut self,
         _index: LogIndex,
@@ -273,5 +312,68 @@ mod tests {
         assert!(kv.apply(LogIndex(2), &transaction).is_err());
         assert!(kv.apply(LogIndex(3), &LogPayload::Noop).is_err());
         assert_eq!(kv.query(&get("k")), Ok(value("")));
+    }
+
+    fn validate(command: &ClientCommand) -> Result<(), ValidationError> {
+        KvStateMachine::default().validate(command, &CommandLimits::default())
+    }
+
+    fn transaction_of(count: usize) -> ClientCommand {
+        ClientCommand::Transaction(vec![Operation::Ping {}; count])
+    }
+
+    #[test]
+    fn validate_accepts_single_and_bounded_transactions() {
+        assert_eq!(validate(&ClientCommand::Single(set("k", "v"))), Ok(()));
+        assert_eq!(validate(&transaction_of(1)), Ok(()));
+        assert_eq!(validate(&transaction_of(256)), Ok(()));
+    }
+
+    #[test]
+    fn validate_rejects_empty_and_oversized_transactions() {
+        assert_eq!(
+            validate(&transaction_of(0)),
+            Err(ValidationError::TransactionSize {
+                operations: 0,
+                max: 256
+            })
+        );
+        assert_eq!(
+            validate(&transaction_of(257)),
+            Err(ValidationError::TransactionSize {
+                operations: 257,
+                max: 256
+            })
+        );
+    }
+
+    #[test]
+    fn validate_limits_serialized_payload_size() {
+        let limits = CommandLimits {
+            max_payload_bytes: 64,
+            ..CommandLimits::default()
+        };
+        let kv = KvStateMachine::default();
+        assert_eq!(
+            kv.validate(&ClientCommand::Single(set("k", "short")), &limits),
+            Ok(())
+        );
+        assert!(matches!(
+            kv.validate(&ClientCommand::Single(set("k", &"x".repeat(64))), &limits),
+            Err(ValidationError::PayloadTooLarge { max: 64, .. })
+        ));
+        let big = ClientCommand::Single(set("k", &"x".repeat(262_144)));
+        assert!(matches!(
+            validate(&big),
+            Err(ValidationError::PayloadTooLarge { max: 262_144, .. })
+        ));
+    }
+
+    #[test]
+    fn unavailable_validation_is_not_success() {
+        assert!(matches!(
+            UnavailableStateMachine.validate(&transaction_of(1), &CommandLimits::default()),
+            Err(ValidationError::Unsupported(_))
+        ));
     }
 }

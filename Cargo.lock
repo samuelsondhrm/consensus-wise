@@ -121,6 +121,8 @@ name = "kv-state-machine"
 version = "0.1.0"
 dependencies = [
  "raft-types",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
