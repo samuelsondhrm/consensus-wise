@@ -1,7 +1,9 @@
 //! Serialized application boundary; no placeholder reports successful apply.
+use std::collections::BTreeMap;
+
 use raft_types::{
-    ApplyResult, ClientCommand, CommandLimits, LogIndex, LogPayload, Operation, OperationResult,
-    StateMachineSnapshot, Unsupported,
+    ApplyResult, ClientCommand, ClientResult, CommandLimits, LogIndex, LogPayload, Operation,
+    OperationResult, StateMachineSnapshot, Unsupported,
 };
 
 pub trait StateMachine {
@@ -58,3 +60,218 @@ pub trait StateMachine {
 pub struct UnavailableStateMachine;
 
 impl StateMachine for UnavailableStateMachine {}
+
+#[derive(Debug, Default)]
+pub struct KvStateMachine {
+    values: BTreeMap<String, String>,
+}
+
+impl KvStateMachine {
+    fn get(&self, key: &str) -> String {
+        self.values.get(key).cloned().unwrap_or_default()
+    }
+
+    fn length(&self, key: &str) -> u64 {
+        // Unicode scalar values, not bytes.
+        self.values
+            .get(key)
+            .map_or(0, |value| value.chars().count() as u64)
+    }
+
+    fn execute(&mut self, operation: &Operation) -> OperationResult {
+        match operation {
+            Operation::Ping {} => OperationResult::Pong {},
+            Operation::Get { key } => OperationResult::Value(self.get(key)),
+            Operation::Strlen { key } => OperationResult::Length(self.length(key)),
+            Operation::Set { key, value } => {
+                self.values.insert(key.clone(), value.clone());
+                OperationResult::Ok {}
+            }
+            Operation::Del { key } => {
+                OperationResult::Value(self.values.remove(key).unwrap_or_default())
+            }
+            Operation::Append { key, value } => {
+                self.values.entry(key.clone()).or_default().push_str(value);
+                OperationResult::Ok {}
+            }
+        }
+    }
+}
+
+impl StateMachine for KvStateMachine {
+    fn apply(
+        &mut self,
+        _index: LogIndex,
+        payload: &LogPayload,
+    ) -> Result<ApplyResult, Unsupported> {
+        // shortcut: retries are not deduplicated yet, add the request-result cache before wiring apply to the log.
+        match payload {
+            LogPayload::Client {
+                command: ClientCommand::Single(operation),
+                ..
+            } => Ok(ApplyResult::Client(ClientResult::Single(
+                self.execute(operation),
+            ))),
+            LogPayload::Client {
+                command: ClientCommand::Transaction(_),
+                ..
+            } => Err(Unsupported {
+                feature: "transaction apply",
+            }),
+            LogPayload::Noop | LogPayload::ConfigChange { .. } => Err(Unsupported {
+                feature: "metadata entry apply",
+            }),
+        }
+    }
+
+    fn query(&self, operation: &Operation) -> Result<OperationResult, Unsupported> {
+        match operation {
+            Operation::Ping {} => Ok(OperationResult::Pong {}),
+            Operation::Get { key } => Ok(OperationResult::Value(self.get(key))),
+            Operation::Strlen { key } => Ok(OperationResult::Length(self.length(key))),
+            Operation::Set { .. } | Operation::Del { .. } | Operation::Append { .. } => {
+                Err(Unsupported {
+                    feature: "query of a mutating operation",
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use raft_types::RequestKey;
+
+    fn single(operation: Operation) -> LogPayload {
+        LogPayload::Client {
+            key: RequestKey {
+                client_id: "test".into(),
+                request_id: "1".into(),
+            },
+            command: ClientCommand::Single(operation),
+        }
+    }
+
+    fn run(kv: &mut KvStateMachine, operation: Operation) -> Option<OperationResult> {
+        match kv.apply(LogIndex(1), &single(operation)) {
+            Ok(ApplyResult::Client(ClientResult::Single(result))) => Some(result),
+            _ => None,
+        }
+    }
+
+    fn set(key: &str, value: &str) -> Operation {
+        Operation::Set {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn append(key: &str, value: &str) -> Operation {
+        Operation::Append {
+            key: key.into(),
+            value: value.into(),
+        }
+    }
+
+    fn get(key: &str) -> Operation {
+        Operation::Get { key: key.into() }
+    }
+
+    fn strln(key: &str) -> Operation {
+        Operation::Strlen { key: key.into() }
+    }
+
+    fn del(key: &str) -> Operation {
+        Operation::Del { key: key.into() }
+    }
+
+    fn value(text: &str) -> OperationResult {
+        OperationResult::Value(text.into())
+    }
+
+    #[test]
+    fn ping_returns_pong() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(
+            run(&mut kv, Operation::Ping {}),
+            Some(OperationResult::Pong {})
+        );
+    }
+
+    #[test]
+    fn missing_key_reads_empty_and_zero_length() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, get("x")), Some(value("")));
+        assert_eq!(run(&mut kv, strln("x")), Some(OperationResult::Length(0)));
+    }
+
+    #[test]
+    fn set_overwrites_and_accepts_empty_value() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, set("k", "a")), Some(OperationResult::Ok {}));
+        assert_eq!(run(&mut kv, set("k", "b")), Some(OperationResult::Ok {}));
+        assert_eq!(run(&mut kv, get("k")), Some(value("b")));
+        assert_eq!(run(&mut kv, set("k", "")), Some(OperationResult::Ok {}));
+        assert_eq!(run(&mut kv, get("k")), Some(value("")));
+        assert_eq!(run(&mut kv, strln("k")), Some(OperationResult::Length(0)));
+    }
+
+    #[test]
+    fn del_returns_previous_value_then_key_is_gone() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, set("k", "v")), Some(OperationResult::Ok {}));
+        assert_eq!(run(&mut kv, del("k")), Some(value("v")));
+        assert_eq!(run(&mut kv, get("k")), Some(value("")));
+        assert_eq!(run(&mut kv, del("k")), Some(value("")));
+    }
+
+    #[test]
+    fn append_creates_missing_key_and_concatenates() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, append("1", "A")), Some(OperationResult::Ok {}));
+        assert_eq!(
+            run(&mut kv, append("1", "BC")),
+            Some(OperationResult::Ok {})
+        );
+        assert_eq!(run(&mut kv, get("1")), Some(value("ABC")));
+        assert_eq!(run(&mut kv, strln("1")), Some(OperationResult::Length(3)));
+    }
+
+    #[test]
+    fn strln_counts_unicode_scalars() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(
+            run(&mut kv, set("u", "héllo日本🍣")),
+            Some(OperationResult::Ok {})
+        );
+        assert_eq!(run(&mut kv, strln("u")), Some(OperationResult::Length(8)));
+    }
+
+    #[test]
+    fn query_reads_without_mutating_and_rejects_writes() {
+        let mut kv = KvStateMachine::default();
+        assert_eq!(run(&mut kv, set("k", "v")), Some(OperationResult::Ok {}));
+        assert_eq!(kv.query(&Operation::Ping {}), Ok(OperationResult::Pong {}));
+        assert_eq!(kv.query(&get("k")), Ok(value("v")));
+        assert_eq!(kv.query(&strln("k")), Ok(OperationResult::Length(1)));
+        assert!(kv.query(&del("k")).is_err());
+        assert!(kv.query(&append("k", "x")).is_err());
+        assert_eq!(kv.query(&get("k")), Ok(value("v")));
+    }
+
+    #[test]
+    fn unimplemented_payloads_never_report_success() {
+        let mut kv = KvStateMachine::default();
+        let transaction = LogPayload::Client {
+            key: RequestKey {
+                client_id: "test".into(),
+                request_id: "2".into(),
+            },
+            command: ClientCommand::Transaction(vec![set("k", "v")]),
+        };
+        assert!(kv.apply(LogIndex(2), &transaction).is_err());
+        assert!(kv.apply(LogIndex(3), &LogPayload::Noop).is_err());
+        assert_eq!(kv.query(&get("k")), Ok(value("")));
+    }
+}
