@@ -162,6 +162,8 @@ dependencies = [
  "clap",
  "raft-transport",
  "raft-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

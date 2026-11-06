@@ -59,7 +59,7 @@ The scaffold accepts a server configuration path and a client seed address:
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json
-cargo run -p raft-cli --locked -- --node 127.0.0.1:7001
+cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute ping
 ```
 
 Both invocations currently exit with an explicit unsupported error. The

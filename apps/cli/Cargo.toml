@@ -11,4 +11,6 @@ workspace = true
 [dependencies]
 clap.workspace = true
 raft-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 raft-transport.workspace = true
