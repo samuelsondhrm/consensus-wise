@@ -1,4 +1,5 @@
 //! Deterministic scheduler; effects are recorded, never implicitly completed.
+mod elections;
 mod engine;
 mod membership;
 mod recovery;
@@ -95,16 +96,23 @@ fn stale_or_early_timer_cannot_trigger_work() -> Result<(), Box<dyn std::error::
 }
 
 #[test]
-fn active_timer_stops_unimplemented_consensus_and_cannot_resume()
--> Result<(), Box<dyn std::error::Error>> {
+fn active_timer_persists_campaign_instead_of_stopping() -> Result<(), Box<dyn std::error::Error>> {
     let mut raft = core(recovered()?)?;
     let effects = raft.step(RaftEvent::TimerFired {
         kind: TimerKind::Election,
         generation: TimerGeneration(4),
         logical_time: LogicalTime(900),
     });
-    assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
-    assert_eq!(raft.step(client(1)), Vec::<Effect>::new());
+    assert!(
+        effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { .. }))
+    );
+    assert!(
+        !effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::StopNode { .. }))
+    );
     Ok(())
 }
 
