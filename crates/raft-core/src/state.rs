@@ -1,4 +1,8 @@
-use raft_types::{CoreStatus, HardState, LogIndex, LogicalTime, NodeId, RecoveredState, Role};
+use raft_types::{
+    CoreStatus, EffectId, HardState, LogIndex, LogicalTime, NodeId, RecoveredState, Role, RpcId,
+    RpcResponse, Term, TimerGeneration,
+};
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     election::ElectionTimer,
@@ -19,12 +23,59 @@ pub(crate) struct State {
     pub commit_index: LogIndex,
     pub last_applied: LogIndex,
     pub logical_time: LogicalTime,
+    pub leader: Option<NodeId>,
+    pub timer: ElectionTimer,
+    pub next_id: u64,
+    pub pending: BTreeMap<EffectId, Pending>,
+    pub votes: BTreeSet<NodeId>,
+    pub rpcs: BTreeMap<RpcId, SentRpc>,
+    pub epoch: TimerGeneration,
+    pub selecting_timeout: bool,
+    pub election_armed: bool,
+    pub durable_end: LogIndex,
+    pub leader_ready: bool,
+    pub heartbeat_generation: TimerGeneration,
+}
+
+#[derive(Debug)]
+pub(crate) enum Continuation {
+    Campaign,
+    Reply {
+        rpc_id: RpcId,
+        response: RpcResponse,
+    },
+    LeaderNoop,
+    None,
+}
+
+#[derive(Debug)]
+pub(crate) struct Pending {
+    pub end: LogIndex,
+    pub acknowledged: bool,
+    pub epoch: TimerGeneration,
+    pub term: Term,
+    pub action: Continuation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RpcKind {
+    Vote,
+    Append,
+}
+
+#[derive(Debug)]
+pub(crate) struct SentRpc {
+    pub peer: NodeId,
+    pub term: Term,
+    pub generation: TimerGeneration,
+    pub kind: RpcKind,
 }
 
 impl State {
-    pub fn new(recovered: RecoveredState) -> Result<Self, LogError> {
+    pub fn new(recovered: RecoveredState, timer: ElectionTimer) -> Result<Self, LogError> {
         let log = Log::new(&recovered)?;
         let boundary = log.boundary();
+        let durable_end = log.last_index();
         Ok(Self {
             hard: recovered.hard_state,
             log,
@@ -32,6 +83,18 @@ impl State {
             commit_index: boundary,
             last_applied: boundary,
             logical_time: LogicalTime(0),
+            leader: None,
+            timer,
+            next_id: 1,
+            pending: BTreeMap::new(),
+            votes: BTreeSet::new(),
+            rpcs: BTreeMap::new(),
+            epoch: TimerGeneration(0),
+            selecting_timeout: false,
+            election_armed: true,
+            durable_end,
+            leader_ready: false,
+            heartbeat_generation: TimerGeneration(0),
         })
     }
 
@@ -40,7 +103,14 @@ impl State {
         Ok(CoreStatus {
             role: self.role,
             term: self.hard.current_term,
-            leader_hint: raft_types::LeaderHint::default(),
+            leader_hint: raft_types::LeaderHint {
+                leader_id: self.leader.clone(),
+                leader_address: self
+                    .leader
+                    .as_ref()
+                    .and_then(|id| self.log.effective_configuration().voters.get(id))
+                    .cloned(),
+            },
             effective_configuration: self.log.effective_configuration().clone(),
             committed_configuration,
             commit_index: self.commit_index,
@@ -55,7 +125,7 @@ mod tests {
     use super::*;
     use raft_types::{
         Configuration, ConfigurationChange, HardState, LogEntry, LogPayload, Member, RequestKey,
-        Term,
+        Term, TimerGeneration,
     };
 
     fn config_state() -> Result<(State, Configuration, Configuration), Box<dyn std::error::Error>> {
@@ -93,7 +163,17 @@ mod tests {
             }],
             initial_configuration: initial.clone(),
         };
-        Ok((State::new(recovered)?, initial, updated))
+        Ok((
+            State::new(
+                recovered,
+                ElectionTimer {
+                    generation: TimerGeneration(0),
+                    deadline: LogicalTime(0),
+                },
+            )?,
+            initial,
+            updated,
+        ))
     }
 
     #[test]
