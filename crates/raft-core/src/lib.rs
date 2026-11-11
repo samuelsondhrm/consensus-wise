@@ -27,142 +27,6 @@ pub struct RaftCore {
     stopped: bool,
 }
 
-#[cfg(test)]
-mod overflow_tests {
-    use super::*;
-
-    fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
-        let node_id = raft_types::NodeId::try_from("n1".to_owned())?;
-        let recovered = raft_types::RecoveredState {
-            hard_state: HardState::default(),
-            snapshot: None,
-            log: vec![],
-            initial_configuration: raft_types::Configuration {
-                index: LogIndex(0),
-                voters: [(node_id.clone(), "n1:1".into())].into(),
-            },
-        };
-        Ok(RaftCore::new(
-            recovered,
-            CoreConfig {
-                node_id,
-                election_timer: election::ElectionTimer {
-                    generation: TimerGeneration(1),
-                    deadline: LogicalTime(10),
-                },
-            },
-        )?)
-    }
-
-    #[test]
-    fn exhausted_counters_fail_stop_without_emitting_work() -> Result<(), Box<dyn std::error::Error>>
-    {
-        for counter in 0..4 {
-            let mut core = core()?;
-            match counter {
-                0 => core.state.next_id = u64::MAX,
-                1 => core.state.epoch = TimerGeneration(u64::MAX),
-                2 => core.state.hard.current_term = Term(u64::MAX),
-                _ => core.state.timer.generation = TimerGeneration(u64::MAX),
-            }
-            let generation = core.state.timer.generation;
-            let effects = core.step(RaftEvent::TimerFired {
-                kind: TimerKind::Election,
-                generation,
-                logical_time: LogicalTime(10),
-            });
-            assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn exhausted_heartbeat_counter_and_deadline_fail_stop() -> Result<(), Box<dyn std::error::Error>>
-    {
-        for overflow_time in [false, true] {
-            let mut core = core()?;
-            core.state.role = Role::Leader;
-            core.state.leader_ready = true;
-            if !overflow_time {
-                core.state.heartbeat_generation = TimerGeneration(u64::MAX);
-            }
-            let effects = core.step(RaftEvent::TimerFired {
-                kind: TimerKind::Heartbeat,
-                generation: core.state.heartbeat_generation,
-                logical_time: LogicalTime(if overflow_time { u64::MAX } else { 10 }),
-            });
-            assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn exhausted_recovered_log_index_is_rejected_before_log_arithmetic()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let core = core()?;
-        let recovered = raft_types::RecoveredState {
-            hard_state: HardState::default(),
-            snapshot: None,
-            log: vec![raft_types::LogEntry {
-                index: LogIndex(u64::MAX),
-                term: Term(1),
-                payload: raft_types::LogPayload::Noop,
-            }],
-            initial_configuration: core.state.log.effective_configuration().clone(),
-        };
-        assert!(RaftCore::new(recovered, core.config).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn leader_noop_index_overflow_fails_stop() -> Result<(), Box<dyn std::error::Error>> {
-        let mut core = core()?;
-        let index = LogIndex(u64::MAX - 1);
-        let recovered = raft_types::RecoveredState {
-            hard_state: HardState::default(),
-            log: vec![],
-            initial_configuration: core.state.log.effective_configuration().clone(),
-            snapshot: Some(raft_types::RecoveredSnapshot {
-                meta: raft_types::SnapshotMeta {
-                    format_version: 1,
-                    snapshot_id: "s".into(),
-                    last_included_index: index,
-                    last_included_term: Term(0),
-                    committed_configuration: core.state.log.effective_configuration().clone(),
-                    byte_len: 0,
-                    sha256: String::new(),
-                },
-                state_machine: raft_types::StateMachineSnapshot {
-                    last_applied: index,
-                    ..Default::default()
-                },
-            }),
-        };
-        core.state = State::new(recovered, core.config.election_timer)?;
-        let effects = core.step(RaftEvent::TimerFired {
-            kind: TimerKind::Election,
-            generation: TimerGeneration(1),
-            logical_time: LogicalTime(10),
-        });
-        let id = effects
-            .iter()
-            .find_map(|effect| match effect {
-                Effect::Persist { effect_id, .. } => Some(*effect_id),
-                _ => None,
-            })
-            .ok_or("missing persist")?;
-        let effects = core.step(RaftEvent::Persisted {
-            effect_id: id,
-            result: Ok(raft_types::StorageReceipt {
-                effect_id: id,
-                durable_log_end: index,
-            }),
-        });
-        assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
-        Ok(())
-    }
-}
-
 impl RaftCore {
     /// Recovery supplies a validated durable suffix, not a committed suffix.
     /// The runtime arms the initial configured election deadline once on startup.
@@ -764,5 +628,141 @@ impl RaftCore {
             }
         }
         Ok(vec![])
+    }
+}
+
+#[cfg(test)]
+mod overflow_tests {
+    use super::*;
+
+    fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
+        let node_id = raft_types::NodeId::try_from("n1".to_owned())?;
+        let recovered = raft_types::RecoveredState {
+            hard_state: HardState::default(),
+            snapshot: None,
+            log: vec![],
+            initial_configuration: raft_types::Configuration {
+                index: LogIndex(0),
+                voters: [(node_id.clone(), "n1:1".into())].into(),
+            },
+        };
+        Ok(RaftCore::new(
+            recovered,
+            CoreConfig {
+                node_id,
+                election_timer: election::ElectionTimer {
+                    generation: TimerGeneration(1),
+                    deadline: LogicalTime(10),
+                },
+            },
+        )?)
+    }
+
+    #[test]
+    fn exhausted_counters_fail_stop_without_emitting_work() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for counter in 0..4 {
+            let mut core = core()?;
+            match counter {
+                0 => core.state.next_id = u64::MAX,
+                1 => core.state.epoch = TimerGeneration(u64::MAX),
+                2 => core.state.hard.current_term = Term(u64::MAX),
+                _ => core.state.timer.generation = TimerGeneration(u64::MAX),
+            }
+            let generation = core.state.timer.generation;
+            let effects = core.step(RaftEvent::TimerFired {
+                kind: TimerKind::Election,
+                generation,
+                logical_time: LogicalTime(10),
+            });
+            assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_heartbeat_counter_and_deadline_fail_stop() -> Result<(), Box<dyn std::error::Error>>
+    {
+        for overflow_time in [false, true] {
+            let mut core = core()?;
+            core.state.role = Role::Leader;
+            core.state.leader_ready = true;
+            if !overflow_time {
+                core.state.heartbeat_generation = TimerGeneration(u64::MAX);
+            }
+            let effects = core.step(RaftEvent::TimerFired {
+                kind: TimerKind::Heartbeat,
+                generation: core.state.heartbeat_generation,
+                logical_time: LogicalTime(if overflow_time { u64::MAX } else { 10 }),
+            });
+            assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_recovered_log_index_is_rejected_before_log_arithmetic()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let core = core()?;
+        let recovered = raft_types::RecoveredState {
+            hard_state: HardState::default(),
+            snapshot: None,
+            log: vec![raft_types::LogEntry {
+                index: LogIndex(u64::MAX),
+                term: Term(1),
+                payload: raft_types::LogPayload::Noop,
+            }],
+            initial_configuration: core.state.log.effective_configuration().clone(),
+        };
+        assert!(RaftCore::new(recovered, core.config).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn leader_noop_index_overflow_fails_stop() -> Result<(), Box<dyn std::error::Error>> {
+        let mut core = core()?;
+        let index = LogIndex(u64::MAX - 1);
+        let recovered = raft_types::RecoveredState {
+            hard_state: HardState::default(),
+            log: vec![],
+            initial_configuration: core.state.log.effective_configuration().clone(),
+            snapshot: Some(raft_types::RecoveredSnapshot {
+                meta: raft_types::SnapshotMeta {
+                    format_version: 1,
+                    snapshot_id: "s".into(),
+                    last_included_index: index,
+                    last_included_term: Term(0),
+                    committed_configuration: core.state.log.effective_configuration().clone(),
+                    byte_len: 0,
+                    sha256: String::new(),
+                },
+                state_machine: raft_types::StateMachineSnapshot {
+                    last_applied: index,
+                    ..Default::default()
+                },
+            }),
+        };
+        core.state = State::new(recovered, core.config.election_timer)?;
+        let effects = core.step(RaftEvent::TimerFired {
+            kind: TimerKind::Election,
+            generation: TimerGeneration(1),
+            logical_time: LogicalTime(10),
+        });
+        let id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Persist { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .ok_or("missing persist")?;
+        let effects = core.step(RaftEvent::Persisted {
+            effect_id: id,
+            result: Ok(raft_types::StorageReceipt {
+                effect_id: id,
+                durable_log_end: index,
+            }),
+        });
+        assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+        Ok(())
     }
 }
