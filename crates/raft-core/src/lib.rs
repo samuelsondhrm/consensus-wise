@@ -521,6 +521,7 @@ impl RaftCore {
             RpcRequest::Append(req) => {
                 let changed = self.observe_term(req.term)?;
                 let mut effects = vec![];
+                // An uncommitted configuration may already exclude the legitimate leader.
                 if req.term == self.state.hard.current_term
                     && from == &req.leader_id
                     && Self::well_formed_append(&req)
