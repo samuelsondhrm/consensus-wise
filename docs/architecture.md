@@ -1,8 +1,9 @@
 # Architecture and implementation boundaries
 
-The core remains follower-only; the bounded frame codec is implemented, while TCP
-and runtime wiring remain unavailable. This document describes implemented
-interfaces and their limits; it does not claim a working Raft cluster.
+The core owns durable election semantics; replication, client authority and runtime
+integration remain separate work. The bounded frame codec is implemented, while TCP
+and runtime wiring remain unavailable. This document distinguishes core behavior
+from a working Raft cluster.
 
 ## Dependency direction
 
@@ -47,6 +48,12 @@ Core starts as follower with unknown leader, recovered term/vote and commit/appl
 at the snapshot boundary (zero without a snapshot). A retained durable suffix is
 not automatically committed. Effective membership comes from its latest config
 entry; committed membership initially comes from the snapshot or initial config.
+Election transitions use durable hard state: a candidate's self-vote and term must
+be persisted before vote requests that depend on them, and a granted vote is not
+replied to until its term/vote update is durable. Voting is limited to eligible
+voters and requires an up-to-date candidate log; each node grants at most one vote
+per term. Quorum counts distinct voters in the effective configuration. See
+[elections](elections.md) for semantics and the current handoff boundary.
 
 Live core state owns hard state and the logical `Log`, not the recovery bundle.
 Status derives effective membership from `Log::effective_configuration()` and
@@ -64,23 +71,29 @@ publish_snapshot is the only compaction step.
 
 Timer generations and deadlines are supplied by the caller. LogicalTime and Millis
 use milliseconds within a process/simulation epoch; no real clock or random sampling
-occurs inside core. S2 must add timer rearming, randomized delay selection through
-runtime input and durable election continuations.
+occurs inside core. Runtime supplies randomized election delays through the
+`SelectElectionTimeout`/`ElectionTimeoutSelected` handshake, then executes the
+returned `ArmTimer`; the initial configured timer is armed on startup. Stale
+generations and early election timer deliveries do not start elections.
 
-Current follower requests yield NotLeader. Stale/early election timers and follower
-heartbeat timers are ignored. Active election timers, RPCs and unsupported successful
-completion events yield StopNode. Storage failures also stop the node. A stopped
-core produces no further effects. There are no successful votes, appends, reads or
-writes. Local status() is an inspection API: exposing cluster_status over the
-network still requires the frozen leader authority barrier.
+Follower client requests yield NotLeader. Elections and vote RPC handling are core
+responsibilities; they do not imply working append replication, client service, or
+network execution. Storage failures stop the node, and a stopped core produces no
+further effects. Local status() is an inspection API: exposing cluster_status over
+the network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
 UnavailableStorage and UnavailableStateMachine. TCP transport and replication
 APIs also fail explicitly. The bounded request/response frame codec is implemented
 (see [transport.md](transport.md)). Logical log lookup is implemented in raft-core
 log.rs. Their owning PICs must replace the remaining stubs.
-The runtime never treats returned effect order as proof of completion. A Persist
-effect's ID must equal its batch ID and be correlated with Persisted. The ordered
+The ordered StorageWorker executes persistence commands and validates IDs, but is
+not yet wired to actor effects. Only MemoryStorage currently implements Storage;
+there is no filesystem backend. A memory crash/recovery exercise is not evidence of
+durable disk restart, and a storage-worker pair test is not a running cluster.
+Four-process G2 is not complete. The runtime never treats returned effect order as
+proof of completion. A Persist effect's ID must equal its batch ID and be
+correlated with Persisted. The ordered
 storage worker implements execution and ID validation (see
 [storage-worker.md](storage-worker.md)); actor effect dispatch is not implemented yet.
 

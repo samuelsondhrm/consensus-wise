@@ -25,13 +25,13 @@ The intended system follows these specifications:
 | Transactions         | Atomic operation batches and request deduplication for safe retries                                    |
 | Deployment           | Docker Compose, with Portainer CE and Dozzle for local operations                                      |
 
-The current implementation provides the workspace, shared contracts, follower
-core boundary, deterministic simulator, and subsystem API scaffolds. Election,
-replication, durable storage, KV execution, networking, and deployment are still
-under development.
+The current implementation provides shared contracts, persistence-gated election
+transitions, deterministic simulation, an ordered storage worker and an in-memory
+WAL backend. Replication, disk storage, client authority, live runtime/networking
+and deployment remain unavailable; this is not yet a running cluster.
 
 For implementation details, see the [architecture](docs/architecture.md),
-[decisions](docs/decisions.md), and
+[decisions](docs/decisions.md), [durable elections](docs/elections.md), and
 [membership transition cases](docs/membership-transition-cases.md).
 
 ## How to run
