@@ -1,8 +1,10 @@
 # Storage protocol (PIC2)
 
-Status: S1. Implemented: logical log (`raft-core/src/log.rs`), WAL record codec and
-replay (`raft-storage/src/wal.rs`), memory backend (`raft-storage/src/memory.rs`).
-Disk backend, `meta.json` handling and snapshots are designed here but not built yet.
+Status: S2. Implemented: logical log (`raft-core/src/log.rs`), WAL record codec and
+replay (`raft-storage/src/wal.rs`), memory backend (`raft-storage/src/memory.rs`),
+disk backend with `meta.json` (`raft-storage/src/file.rs`), and pure replication
+helpers (`raft-core/src/replication.rs`). Not yet wired into `RaftCore::step`.
+Snapshots are designed here but not built yet.
 
 ## Logical log
 
@@ -100,6 +102,49 @@ Same synchronous `Storage` API and the same record bytes as the disk WAL.
 - Delayed or reordered `Persisted` delivery is the simulator's job: call `persist`,
   hold the receipt, schedule the `Persisted` event later.
 - Snapshot methods still return `Unsupported` (S4).
+
+## Disk backend
+
+`FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)` does no I/O;
+it is meant to be the `StorageWorker::start` factory. `recover()` then:
+
+1. creates `data_dir` if needed;
+2. validates `meta.json` (version, cluster_id, node_id), or bootstraps it when neither
+   it nor `wal.log` exists (write `meta.json.tmp`, fsync, rename, fsync directory);
+3. opens or creates `wal.log`, decodes and replays it, truncates and fsyncs a torn
+   final record, and positions at the end.
+
+`persist` validates the batch, appends one record and `sync_data`s before returning
+the receipt. A write or sync error drops the file handle, so every later `persist`
+fails until `recover()` re-reads the file. Directory fsync is skipped on non-Unix
+hosts (Windows cannot open a directory handle); containers run on Linux.
+
+Crash-point tests live in `raft-storage/src/file.rs`: crash before write, written but
+unacknowledged record, acknowledged batches across restart, restart after vote, torn
+final record (several cut points), mid-file corruption, identity mismatch, unknown
+meta version, WAL without `meta.json`. Losing an unsynced write on power failure is
+modeled by `MemoryStorage::crash()`, not by the disk tests.
+
+## Replication helpers (`raft-core/src/replication.rs`)
+
+Pure functions; term handling and effect plumbing stay in the core facade.
+
+- `follower_append(log, commit_index, current_term, request)`: consistency check
+  against `prev_log_index/term`, rejection hints (`conflict_index` = last+1 when prev
+  is missing, else first index of the conflicting term with `conflict_term`), skips
+  entries at or below the snapshot boundary, truncates only from the first real
+  conflict, fails with `CommittedConflict` if that is at or below `commit_index`.
+  Success acknowledges `prev + entries.len()` only. Returns the `LogWrite` to persist
+  (or `None`) and `commit_to = max(commit, min(leader_commit, match))`.
+- `next_batch(log, next_index, max_bytes)`: prev index/term plus entries capped by
+  `serde_json` size, never empty when entries exist; `Compacted` means send a snapshot.
+- `Progress`: per-peer `next_index`/`match_index` with in-flight RPCs keyed by
+  `RpcId`. Each reply is counted once; unknown, duplicate or other-term replies are
+  `Stale`; `match_index` never regresses and never exceeds what that RPC carried;
+  rejections move `next_index` back using the hints, but not below `match_index + 1`.
+- `advance_commit(log, configuration, term, commit, matches)`: highest index with a
+  quorum (via `membership::has_quorum`) whose entry is from the current term. The
+  leader belongs in `matches` only at its durable log end.
 
 ## Proposed handoffs (need sign-off)
 

@@ -178,6 +178,7 @@ version = "0.1.0"
 dependencies = [
  "raft-storage",
  "raft-types",
+ "serde_json",
  "thiserror",
 ]
 
@@ -210,6 +211,7 @@ name = "raft-storage"
 version = "0.1.0"
 dependencies = [
  "raft-types",
+ "serde",
  "serde_json",
 ]
 
