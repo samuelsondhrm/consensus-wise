@@ -6,7 +6,7 @@ use raft_transport::{
 };
 use raft_types::{
     ClientCommand, ClientResponse, EffectId, LeaderHint, LogIndex, Operation, PersistBatch,
-    RequestKey, RpcResponse, StorageReceipt, VoteRequest, VoteResponse,
+    RequestKey, Role, RpcResponse, StorageReceipt, StructuredEvent, VoteRequest, VoteResponse,
 };
 use std::net::SocketAddr;
 use tokio::{task::JoinHandle, time::timeout};
@@ -55,6 +55,7 @@ async fn exchange(address: SocketAddr, request: Request) -> Result<Response, Tra
 struct Script<F> {
     step: F,
     addresses: BTreeMap<NodeId, String>,
+    status: CoreStatus,
 }
 
 impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
@@ -65,6 +66,23 @@ impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
     fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError> {
         Ok(self.addresses.get(peer).cloned())
     }
+
+    fn status(&self) -> Result<CoreStatus, LogError> {
+        Ok(self.status.clone())
+    }
+}
+
+fn follower_status(config: &NodeConfig) -> CoreStatus {
+    CoreStatus {
+        role: Role::Follower,
+        term: Term(0),
+        leader_hint: LeaderHint::default(),
+        effective_configuration: config.initial_configuration.clone(),
+        committed_configuration: config.initial_configuration.clone(),
+        commit_index: LogIndex(0),
+        last_applied: LogIndex(0),
+        staged_learners: Vec::new(),
+    }
 }
 
 fn actor<F: FnMut(RaftEvent) -> Vec<Effect>>(
@@ -72,11 +90,13 @@ fn actor<F: FnMut(RaftEvent) -> Vec<Effect>>(
     storage: StorageWorker,
     step: F,
 ) -> Actor<Script<F>> {
+    let status = follower_status(&config);
     Actor::new(
         config,
         Script {
             step,
             addresses: BTreeMap::new(),
+            status,
         },
         KvStateMachine::default(),
         storage,
@@ -89,7 +109,7 @@ async fn start<C: EventCore + Send + 'static>(
 ) -> std::io::Result<(SocketAddr, JoinHandle<Result<(), ActorError>>)> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
-    Ok((address, tokio::spawn(actor.serve(listener))))
+    Ok((address, tokio::spawn(actor.serve(listener, pending()))))
 }
 
 async fn next(
@@ -121,7 +141,17 @@ async fn real_core_routes_tcp_client_request_and_rejects_invalid_identity() -> T
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let address = listener.local_addr()?;
     let delay = Millis(config.timing.election_max_ms);
-    let server = tokio::spawn(serve_node(listener, config, storage, recovered, delay));
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_node_until(
+        listener,
+        config,
+        storage,
+        recovered,
+        delay,
+        async {
+            let _ = shutdown.await;
+        },
+    ));
     let invalid = Request::Execute {
         key: RequestKey {
             client_id: "client".into(),
@@ -140,7 +170,8 @@ async fn real_core_routes_tcp_client_request_and_rejects_invalid_identity() -> T
             ..
         }
     ));
-    server.abort();
+    stop.send(()).map_err(|()| "shutdown receiver dropped")?;
+    timeout(WAIT, server).await???;
     Ok(())
 }
 
@@ -396,6 +427,92 @@ async fn persistence_error_reaches_core_and_terminates_node() -> TestResult {
         Err(ActorError::Storage(_))
     ));
     assert!(timeout(WAIT, client).await??.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_persist_and_reports_sync_failure() -> TestResult {
+    for fail_sync in [false, true] {
+        let mut config = config()?;
+        config.limits.actor_channel_capacity = 1;
+        let initial = config.initial_configuration.clone();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (storage, _) = StorageWorker::start(1, move || {
+            let mut memory = MemoryStorage::new(initial);
+            if fail_sync {
+                memory.fail_next(Fault::Sync);
+            }
+            Ok(GatedStorage {
+                memory,
+                started,
+                release: gate,
+            })
+        })
+        .await?;
+        let actor = actor(config, storage, |event| match event {
+            RaftEvent::ClientReceived { .. } => vec![persist(1), persist(2)],
+            _ => Vec::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(actor.serve(listener, async {
+            let _ = shutdown.await;
+        }));
+        let client = tokio::spawn(exchange(address, ping()));
+        assert_eq!(timeout(WAIT, starts.recv()).await?, Some(EffectId(1)));
+        stop.send(()).map_err(|()| "shutdown receiver dropped")?;
+
+        // The listener closes while the accepted write is still gated.
+        assert!(timeout(WAIT, client).await??.is_err());
+        assert!(
+            timeout(WAIT, tokio::net::TcpStream::connect(address))
+                .await?
+                .is_err()
+        );
+        assert!(!server.is_finished());
+        release.send(())?;
+
+        let result = timeout(WAIT, server).await??;
+        if fail_sync {
+            assert!(matches!(result, Err(ActorError::Storage(_))));
+        } else {
+            result?;
+        }
+        assert_eq!(timeout(WAIT, starts.recv()).await?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_log_effect_does_not_interrupt_client_reply() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let fields = StructuredEvent {
+        event: "election_started".into(),
+        node_id: config.node_id.clone(),
+        status: CoreStatus {
+            role: Role::Candidate,
+            term: Term(1),
+            ..follower_status(&config)
+        },
+    };
+    let actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => vec![
+            Effect::EmitEvent {
+                structured_fields: fields.clone(),
+            },
+            not_leader(local_token),
+        ],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    assert!(matches!(
+        exchange(address, ping()).await?,
+        Response::NotLeader { .. }
+    ));
+    server.abort();
     Ok(())
 }
 

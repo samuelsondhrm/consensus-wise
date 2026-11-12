@@ -112,9 +112,42 @@ Ingress, waiters, deferred writes and outbound RPCs are bounded. Ingress overloa
 reports Busy before admission. Exhausting the actor's deferred-effect capacity
 reports a runtime error.
 
-The actor handles Persist, SendRpc, ReplyRpc, ReplyClient, ArmTimer and StopNode.
-Apply, read serving, snapshot and structured log effects fail explicitly until
+The actor handles Persist, SendRpc, ReplyRpc, ReplyClient, ArmTimer, EmitEvent
+and StopNode. Apply, read serving and snapshot effects fail explicitly until
 their handlers are available.
+
+### Runtime logs and shutdown
+
+The actor writes one JSON object per line to stderr. Each record has an
+`event` and `node_id`. The other fields depend on the event.
+
+| Events | Fields |
+| --- | --- |
+| `node_started`, core `EmitEvent` | `status` with term, role, leader hint, configurations, commit index and last applied. Startup reports `status_error` if the core status is unavailable. |
+| `node_stopping`, `node_stopped` | `error` (null on a clean exit). The stopping record also reports waiter, persist and outbound RPC counts. |
+| `rpc_received`, `rpc_started`, `rpc_completed` | Local `rpc_id`, `peer_id`, RPC kind for receive/start, sent term and timer generation for outbound calls. Completion reports any transport error. |
+| `timer_armed`, `timer_fired` | Timer kind and generation with the configured delay or elapsed logical time in milliseconds. |
+| `storage_submitted`, `storage_completed` | `effect_id`, with `during_shutdown` and any storage error on completion. |
+| `storage_shutdown_failed` | Error returned while draining or joining the worker. |
+
+Log records omit request bodies, KV values and snapshot bytes. An RPC start
+records task dispatch. An RPC completion with a null error records a decoded
+reply. Raft consensus decisions are reported separately by the core through
+`EmitEvent`. The actor writes logs synchronously and ignores log I/O errors.
+
+Call `serve_node_until` with a shutdown future that resolves when the owner
+requests a stop. On shutdown or a runtime error the actor drops the TCP
+listener, cancels connection tasks and outbound RPCs, and releases waiters.
+Clients whose connections close before a reply can have an unknown outcome.
+The actor drains and joins the worker for batches already accepted by storage.
+Deferred batches are discarded. Drained receipts are logged without producing
+new Raft effects. A storage error during the drain fails a requested shutdown.
+When the actor already failed, the original error is returned and any drain
+failure is also logged. An in-progress storage call must return before the
+worker can finish shutdown.
+
+The process will pass its shutdown signal into this API when durable startup
+is wired.
 
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,

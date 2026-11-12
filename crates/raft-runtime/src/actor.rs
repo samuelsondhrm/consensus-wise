@@ -1,3 +1,4 @@
+mod logs;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -14,13 +15,14 @@ use raft_transport::{
     tcp::{ListenerOptions, serve},
 };
 use raft_types::{
-    ClientRequest, CommandLimits, Effect, ErrorCode, LocalToken, LogicalTime, Millis, NodeId,
-    Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest, StorageError, Term, TimerGeneration,
-    TimerKind, TransportError,
+    ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken, LogicalTime, Millis,
+    NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest, StorageError, Term,
+    TimerGeneration, TimerKind, TransportError,
 };
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    future::pending,
+    future::{Future, pending},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -77,6 +79,32 @@ pub async fn serve_node(
     recovered: RecoveredState,
     election_delay: Millis,
 ) -> Result<(), ActorError> {
+    serve_node_until(
+        listener,
+        config,
+        storage,
+        recovered,
+        election_delay,
+        pending(),
+    )
+    .await
+}
+
+/// Serves a recovered node until the supplied shutdown future resolves or the node fails.
+/// Shutdown closes ingress and connections, cancels outbound RPCs, and drains accepted
+/// storage commands. A client that lost its connection may have an unknown outcome.
+/// The storage worker must be fresh, with no commands already submitted.
+///
+/// # Errors
+/// Reports startup, runtime and storage failures, including storage errors during shutdown.
+pub async fn serve_node_until(
+    listener: TcpListener,
+    config: NodeConfig,
+    storage: StorageWorker,
+    recovered: RecoveredState,
+    election_delay: Millis,
+    shutdown: impl Future<Output = ()>,
+) -> Result<(), ActorError> {
     config.validate()?;
     if !(config.timing.election_min_ms..=config.timing.election_max_ms).contains(&election_delay.0)
     {
@@ -110,12 +138,13 @@ pub async fn serve_node(
     let core = RaftCore::new(recovered, core_config)?;
     let mut actor = Actor::new(config, core, kv, storage, epoch);
     actor.arm_timer(TimerKind::Election, generation, election_delay, epoch)?;
-    actor.serve(listener).await
+    actor.serve(listener, shutdown).await
 }
 
 trait EventCore {
     fn step(&mut self, event: RaftEvent) -> Vec<Effect>;
     fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError>;
+    fn status(&self) -> Result<CoreStatus, LogError>;
 }
 
 impl EventCore for RaftCore {
@@ -137,6 +166,10 @@ impl EventCore for RaftCore {
                     .find(|member| &member.node_id == peer)
                     .map(|member| member.address)
             }))
+    }
+
+    fn status(&self) -> Result<CoreStatus, LogError> {
+        self.status()
     }
 }
 
@@ -304,7 +337,11 @@ impl<C: EventCore> Actor<C> {
         }
     }
 
-    async fn serve(mut self, listener: TcpListener) -> Result<(), ActorError> {
+    async fn serve(
+        mut self,
+        listener: TcpListener,
+        shutdown: impl Future<Output = ()>,
+    ) -> Result<(), ActorError> {
         let capacity = self.config.limits.actor_channel_capacity;
         let (requests, mut inbox) = mpsc::channel(capacity);
         let cancelled = Arc::new(Notify::new());
@@ -317,14 +354,66 @@ impl<C: EventCore> Actor<C> {
             max_connections: capacity,
             request_timeout: Duration::from_millis(self.config.timing.client_deadline_ms),
         };
-        let listener = serve(listener, options, move |envelope, _, deadline| {
-            let ingress = ingress.clone();
-            async move { ingress.request(envelope.request, deadline).await }
-        });
-        tokio::select! {
-            result = self.run(&mut inbox, &cancelled) => result,
-            result = listener => result.map_err(ActorError::from),
+        match self.core.status() {
+            Ok(status) => self.log("node_started", json!({ "status": status })),
+            Err(error) => self.log("node_started", json!({ "status_error": error.to_string() })),
         }
+        let result = {
+            let listener = serve(listener, options, move |envelope, _, deadline| {
+                let ingress = ingress.clone();
+                async move { ingress.request(envelope.request, deadline).await }
+            });
+            tokio::select! {
+                biased;
+                () = shutdown => Ok(()),
+                result = self.run(&mut inbox, &cancelled) => result,
+                result = listener => result.map_err(ActorError::from),
+            }
+        };
+        // Dropping the listener future closes its socket and aborts its connection tasks.
+        drop(inbox);
+        self.finish(result).await
+    }
+
+    async fn finish(mut self, result: Result<(), ActorError>) -> Result<(), ActorError> {
+        self.log(
+            "node_stopping",
+            json!({
+                "error": result.as_ref().err().map(ToString::to_string),
+                "waiters": self.waiters.len(),
+                "deferred_persists": self.persists.len(),
+                "pending_persists": self.storage.pending(),
+                "queued_rpcs": self.outbox.len(),
+                "active_rpcs": self.rpc_tasks.len(),
+            }),
+        );
+        self.waiters.clear();
+        self.persists.clear();
+        self.outbox.clear();
+        self.rpc_tasks.shutdown().await;
+
+        let node_id = &self.config.node_id;
+        let drained = drain_storage(self.storage, node_id).await;
+        if let Err(error) = &drained {
+            logs::emit(
+                node_id,
+                "storage_shutdown_failed",
+                json!({ "error": error.to_string() }),
+            );
+        }
+        let result = result.and(drained);
+        logs::emit(
+            node_id,
+            "node_stopped",
+            json!({
+                "error": result.as_ref().err().map(ToString::to_string),
+            }),
+        );
+        result
+    }
+
+    fn log(&self, event: &str, fields: Value) {
+        logs::emit(&self.config.node_id, event, fields);
     }
 
     async fn run(
@@ -347,9 +436,13 @@ impl<C: EventCore> Actor<C> {
                 }
                 completion = self.storage.next_completion() => {
                     let event = completion?.ok_or(ActorError::WorkerDisconnected)?;
-                    if let RaftEvent::Persisted { result: Err(error), .. } = &event {
+                    if let Some(error) = log_storage_completion(&self.config.node_id, &event, false) {
                         let error = error.clone();
-                        let _ = self.core.step(event);
+                        for effect in self.core.step(event) {
+                            if let Effect::EmitEvent { structured_fields } = effect {
+                                logs::core_event(&structured_fields);
+                            }
+                        }
                         return Err(error.into());
                     }
                     self.step(event)?;
@@ -358,8 +451,15 @@ impl<C: EventCore> Actor<C> {
                 completed = self.rpc_tasks.join_next(), if !self.rpc_tasks.is_empty() => {
                     if let Some(event) = completed {
                         let event = event?;
-                        if let RaftEvent::RpcCompleted { peer, .. } = &event {
+                        if let RaftEvent::RpcCompleted { rpc_id, peer, sent_term, generation, result } = &event {
                             self.active_peers.remove(peer);
+                            self.log("rpc_completed", json!({
+                                "rpc_id": rpc_id,
+                                "peer_id": peer,
+                                "sent_term": sent_term,
+                                "timer_generation": generation,
+                                "error": result.as_ref().err().map(ToString::to_string),
+                            }));
                         }
                         self.step(event)?;
                         self.launch_rpcs();
@@ -370,10 +470,16 @@ impl<C: EventCore> Actor<C> {
                     let now = Instant::now();
                     if let Some(timer) = timer.filter(|timer| timer.deadline <= now) {
                         *self.timer_slot(timer.kind) = None;
+                        let logical_time = self.logical_time(now);
+                        self.log("timer_fired", json!({
+                            "timer_kind": timer_name(timer.kind),
+                            "timer_generation": timer.generation,
+                            "logical_time_ms": logical_time,
+                        }));
                         self.step(RaftEvent::TimerFired {
                             kind: timer.kind,
                             generation: timer.generation,
-                            logical_time: self.logical_time(now),
+                            logical_time,
                         })?;
                     }
                 }
@@ -420,6 +526,21 @@ impl<C: EventCore> Actor<C> {
                 reply: inbound.reply,
             },
         );
+        if let RaftEvent::RpcReceived {
+            rpc_id,
+            from,
+            message,
+        } = &event
+        {
+            self.log(
+                "rpc_received",
+                json!({
+                    "rpc_id": rpc_id,
+                    "peer_id": from,
+                    "rpc_kind": rpc_name(message),
+                }),
+            );
+        }
         self.step(event)
     }
 
@@ -560,7 +681,7 @@ impl<C: EventCore> Actor<C> {
                 Effect::InstallSnapshot { .. } => {
                     return Err(ActorError::UnsupportedEffect("InstallSnapshot"));
                 }
-                Effect::EmitEvent { .. } => return Err(ActorError::UnsupportedEffect("EmitEvent")),
+                Effect::EmitEvent { structured_fields } => logs::core_event(&structured_fields),
             }
         }
         Ok(())
@@ -569,7 +690,7 @@ impl<C: EventCore> Actor<C> {
     fn flush_storage(&mut self) -> Result<(), ActorError> {
         while let Some((id, batch)) = self.persists.pop_front() {
             match self.storage.try_persist(id, batch) {
-                Ok(()) => {}
+                Ok(()) => self.log("storage_submitted", json!({ "effect_id": id })),
                 Err(SubmitError::Full(submission)) => {
                     self.persists.push_front(submission);
                     break;
@@ -590,6 +711,16 @@ impl<C: EventCore> Actor<C> {
                 break;
             };
             self.active_peers.insert(rpc.peer.clone());
+            self.log(
+                "rpc_started",
+                json!({
+                    "rpc_id": rpc.rpc_id,
+                    "peer_id": rpc.peer,
+                    "rpc_kind": rpc_name(&rpc.message),
+                    "sent_term": rpc.term,
+                    "timer_generation": rpc.generation,
+                }),
+            );
             self.rpc_tasks
                 .spawn(rpc.send(self.config.limits.max_frame_bytes));
         }
@@ -615,6 +746,14 @@ impl<C: EventCore> Actor<C> {
             generation,
             deadline,
         });
+        self.log(
+            "timer_armed",
+            json!({
+                "timer_kind": timer_name(kind),
+                "timer_generation": generation,
+                "delay_ms": delay,
+            }),
+        );
         Ok(())
     }
 
@@ -630,6 +769,52 @@ impl<C: EventCore> Actor<C> {
             .into_iter()
             .flatten()
             .min_by_key(|timer| timer.deadline)
+    }
+}
+
+async fn drain_storage(storage: StorageWorker, node_id: &NodeId) -> Result<(), ActorError> {
+    let mut first_error = None;
+    for event in storage.shutdown().await? {
+        if let Some(error) = log_storage_completion(node_id, &event, true) {
+            first_error.get_or_insert_with(|| error.clone());
+        }
+    }
+    first_error.map_or(Ok(()), |error| Err(error.into()))
+}
+
+fn log_storage_completion<'a>(
+    node_id: &NodeId,
+    event: &'a RaftEvent,
+    during_shutdown: bool,
+) -> Option<&'a StorageError> {
+    let RaftEvent::Persisted { effect_id, result } = event else {
+        return None;
+    };
+    let error = result.as_ref().err();
+    logs::emit(
+        node_id,
+        "storage_completed",
+        json!({
+            "effect_id": effect_id,
+            "during_shutdown": during_shutdown,
+            "error": error.map(ToString::to_string),
+        }),
+    );
+    error
+}
+
+fn timer_name(kind: TimerKind) -> &'static str {
+    match kind {
+        TimerKind::Election => "election",
+        TimerKind::Heartbeat => "heartbeat",
+    }
+}
+
+fn rpc_name(request: &RpcRequest) -> &'static str {
+    match request {
+        RpcRequest::Vote(_) => "request_vote",
+        RpcRequest::Append(_) => "append_entries",
+        RpcRequest::Snapshot(_) => "install_snapshot",
     }
 }
 
