@@ -69,8 +69,8 @@ response is written, the connection closes.
 The listener's deadline starts at accept and covers the read, handler and write.
 When active tasks reach the configured limit, additional connections wait in the
 OS listen backlog. A malformed or timed-out connection is closed on its own.
-Dropping the listener future cancels its active connection tasks. The server
-binary will use this listener when the Raft actor is wired.
+Dropping the listener future cancels its active connection tasks. The runtime
+actor uses this listener through `serve_node`.
 
 ## Verification
 

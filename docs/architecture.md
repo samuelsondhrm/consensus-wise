@@ -1,7 +1,7 @@
 # Architecture and implementation boundaries
 
-The core remains follower-only. The bounded frame codec and TCP adapter are
-available for runtime integration.
+The core remains follower-only. The runtime actor connects the TCP adapter to
+core events and the storage worker.
 
 ## Dependency direction
 
@@ -31,13 +31,15 @@ or KV dependency. There is no Raft library dependency.
 | TCP               | raft-transport send_with_deadline, send_async, tcp::serve                |
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
 | Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
-| Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
+| Actor             | raft_runtime::actor::serve_node(listener, config, storage, recovered, election_delay) |
+| Server startup    | run(&Path), pending durable backend startup                               |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
 
 All shared IDs, log entries, commands, results, events/effects and status records
 come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
-nonempty strings at construction/decoding. RequestKey retains the frozen String
-fields; canonical decimal/sequence validation belongs to PIC3's admission boundary.
+nonempty strings at construction/decoding. The actor checks explicit request
+keys for a nonblank client ID and a canonical decimal request ID. Client sequence
+allocation and deduplication follow the client and application contracts.
 Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally
 use empty struct variants to encode empty JSON objects. Strlen accepts strlen but
 always encodes strln. Domain representations are reused by wire DTOs.
@@ -58,16 +60,14 @@ and status lookups propagate `LogError` rather than substituting a configuration
 Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
 snapshot bytes, with chunks staged in core memory, so there is no staged handle type.
-Storage backends will be opened with the configured cluster and node identity and
-validate it against meta.json on recovery. A memory backend exists (see storage.md);
-the disk backend does not yet. One PersistBatch is one
+The filesystem backend validates the configured cluster and node identity
+against meta.json during WAL recovery. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and
 publish_snapshot is the only compaction step.
 
-Timer generations and deadlines are supplied by the caller. LogicalTime and Millis
-use milliseconds within a process/simulation epoch; no real clock or random sampling
-occurs inside core. S2 must add timer rearming, randomized delay selection through
-runtime input and durable election continuations.
+LogicalTime and Millis use milliseconds within a monotonic runtime or simulation
+epoch. Startup supplies the initial election delay and the core supplies
+subsequent timer delays and generations through ArmTimer.
 
 Current follower requests yield NotLeader. Stale/early election timers and follower
 heartbeat timers are ignored. Active election timers, RPCs and unsupported successful
@@ -78,12 +78,43 @@ network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
 UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
-bounded request and response frames (see [transport.md](transport.md)). Runtime
-integration will route these messages to the core.
-The runtime never treats returned effect order as proof of completion. A Persist
-effect's ID must equal its batch ID and be correlated with Persisted. The ordered
-storage worker implements execution and ID validation (see
-[storage-worker.md](storage-worker.md)); actor effect dispatch is not implemented yet.
+bounded request and response frames (see [transport.md](transport.md)).
+
+## Actor and effect dispatch
+
+`serve_node` accepts a bound listener and a storage worker with its recovered
+state. It restores KV at the recovered snapshot boundary and constructs the
+core before serving TCP. The caller selects an initial election delay from the
+configured range. Durable server startup will supply these inputs.
+
+One actor owns the core and KV state. TCP handlers submit decoded requests
+through bounded ingress and await a reply on a oneshot channel. The actor assigns
+local tokens and inbound RPC IDs independently of the wire ID. The transport
+echoes the wire ID to the matching connection. Read-only administrative methods
+without a wire request key use an internal key with an empty client ID.
+
+Client cancellation or expiry releases the waiter and emits ClientExpired after
+admission. A timeout after enqueueing may have an unknown outcome. Expiry
+leaves any accepted proposal intact. The TCP adapter observes cancellation when
+the handler future is dropped or reaches its deadline. An early peer disconnect
+can remain undetected while the connection is waiting for a reply.
+
+The actor runs one schedule per timer kind and replaces that schedule on rearm.
+Outbound RPCs use the effective voter or staged learner address, with at most one
+active call per peer. Completions preserve the sent term and generation for the
+core to check. RPC deadlines include time spent queued in the actor.
+
+Persist effects use the ordered [storage worker](storage-worker.md). A full
+worker leaves the unsent batch in FIFO order while the actor receives completions.
+Durability-dependent effects must be issued by the core after the matching
+Persisted event. Storage failure is delivered to the core and terminates the actor.
+Ingress, waiters, deferred writes and outbound RPCs are bounded. Ingress overload
+reports Busy before admission. Exhausting the actor's deferred-effect capacity
+reports a runtime error.
+
+The actor handles Persist, SendRpc, ReplyRpc, ReplyClient, ArmTimer and StopNode.
+Apply, read serving, snapshot and structured log effects fail explicitly until
+their handlers are available.
 
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
@@ -95,7 +126,8 @@ request is not evidence that it can be proposed or applied.
 Runtime configuration loading and validation are implemented independently of
 the actor (see [configuration](../configs/README.md)). The server validates its
 configuration before startup; `--check-config` exits after that validation without
-opening sockets or modifying data. Actual runtime startup remains unavailable.
+opening sockets or modifying data. The server binary will call the actor after
+durable startup is wired.
 
 ## Simulator use
 
