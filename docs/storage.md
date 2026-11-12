@@ -1,10 +1,12 @@
 # Storage protocol (PIC2)
 
-Status: S2. Implemented: logical log (`raft-core/src/log.rs`), WAL record codec and
-replay (`raft-storage/src/wal.rs`), memory backend (`raft-storage/src/memory.rs`),
-disk backend with `meta.json` (`raft-storage/src/file.rs`), and pure replication
-helpers (`raft-core/src/replication.rs`). Not yet wired into `RaftCore::step`.
-Snapshots are designed here but not built yet.
+Status: S2, plus S4 storage-side snapshots. Implemented: logical log
+(`raft-core/src/log.rs`), WAL record codec and replay (`raft-storage/src/wal.rs`),
+memory backend (`raft-storage/src/memory.rs`), disk backend with `meta.json`
+(`raft-storage/src/file.rs`), snapshot publication, compaction, recovery and chunk
+reads (`raft-storage/src/snapshot.rs`, both backends), and pure replication helpers
+(`raft-core/src/replication.rs`). Not yet wired into `RaftCore::step`; core-side
+snapshot staging and the storage worker's snapshot commands are not built yet.
 
 ## Logical log
 
@@ -37,13 +39,18 @@ view is derived from the log, not stored.
   .raft.lock       server process lock
   meta.json        written once at bootstrap, never rewritten
   wal.log          single WAL file, records appended in order
-  snapshots/       published snapshots (S4)
+  snapshots/
+    current.json   SnapshotMeta of the published snapshot (the manifest)
+    <id>.snap      snapshot bytes; only the published one is kept
 ```
+
+Temp files end in `.tmp`. `recover()` deletes them and any `.snap` that is not
+the published one; they are leftovers of an interrupted publication.
 
 `meta.json`: `{"format_version":1,"cluster_id":"<id>","node_id":"<id>"}`. The backend
 is opened with the configured cluster_id/node_id; `recover()` fails closed if either
 differs or the version is unknown. Missing `meta.json` with an empty directory means
-bootstrap; missing `meta.json` next to an existing WAL is corruption.
+bootstrap; missing `meta.json` next to an existing WAL or manifest is corruption.
 
 Server startup takes an exclusive OS file lock on `.raft.lock` before opening
 the backend. The worker holds it for the backend's lifetime. The file remains
@@ -107,7 +114,8 @@ Same synchronous `Storage` API and the same record bytes as the disk WAL.
 - After a failure or `crash()`, `persist` errors until `recover()`.
 - Delayed or reordered `Persisted` delivery is the simulator's job: call `persist`,
   hold the receipt, schedule the `Persisted` event later.
-- Snapshot methods still return `Unsupported` (S4).
+- `publish_snapshot` with `Fault::Write` publishes nothing; with `Fault::Sync` it
+  publishes the snapshot but leaves the old WAL, modeling a crash between the two.
 
 ## Disk backend
 
@@ -131,6 +139,51 @@ unacknowledged record, acknowledged batches across restart, restart after vote, 
 final record (several cut points), mid-file corruption, identity mismatch, unknown
 meta version, WAL without `meta.json`. Losing an unsynced write on power failure is
 modeled by `MemoryStorage::crash()`, not by the disk tests.
+
+## Snapshots
+
+Payload: the compact `serde_json` encoding of `StateMachineSnapshot`. Helpers in
+`raft-storage`:
+
+- `snapshot_meta(through_index, term, committed_configuration, bytes)` builds the
+  metadata: `format_version` 1, `snapshot_id` `"<index>-<term>"`, `byte_len`, and
+  lowercase hex `sha256` (crate `sha2`, pinned in the workspace).
+- `verify_snapshot(meta, bytes)` checks version, ID (1-64 of `[A-Za-z0-9_-]`, since
+  it becomes a file name and may come from a peer), length, sha256, that the payload
+  decodes, that `last_applied` equals the boundary, and that the configuration index
+  is not past it. Failures are `InvalidBatch`; on recovery they become `Corruption`.
+
+`publish_snapshot(meta, bytes)` is the only compaction step:
+
+1. verify; reject a boundary at or below the current one (`InvalidBatch`, nothing
+   changes);
+2. write `<id>.snap`, then `current.json` (each: temp, fsync, rename, fsync dir);
+3. rewrite `wal.log` the same way as a single record: latest hard state, retained
+   suffix, `truncate_from = boundary + 1`;
+4. delete the previous `.snap` (best effort).
+
+The retained suffix is the local entries after the boundary when the local entry at
+the boundary has the snapshot's term; otherwise it is empty. The receipt's
+`durable_log_end` is the boundary or the last retained entry. Any I/O error leaves
+the backend refusing writes until `recover()`.
+
+WAL replay: when the first record has `truncate_from = Some(f)`, the WAL's base is
+`f - 1` (a rewritten WAL); otherwise 0. A base above 0 without a published snapshot,
+or above the snapshot boundary, is corruption.
+
+| Crash point                        | On restart                                           |
+| ---------------------------------- | ---------------------------------------------------- |
+| Before `current.json` is renamed   | Old snapshot (or none) and old WAL; leftovers removed |
+| After manifest, before WAL rewrite | New snapshot; old WAL entries at or below it ignored, matching suffix kept |
+| After WAL rewrite                  | New snapshot and rewritten WAL                       |
+| Snapshot file damaged or missing   | `Corruption`, fail-stop                              |
+
+`read_snapshot({id, offset, max_bytes})` returns at most `max_bytes` from `offset`
+of the published snapshot; empty at the end. A non-current ID or an offset past the
+end is `InvalidBatch`, so a transfer for a superseded snapshot must restart.
+
+Tests: `raft-storage/tests/snapshot.rs` runs the same scenarios on both backends,
+plus the crash points above.
 
 ## Replication helpers (`raft-core/src/replication.rs`)
 
