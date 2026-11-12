@@ -1,8 +1,7 @@
 # Architecture and implementation boundaries
 
-The core remains follower-only; the bounded frame codec is implemented, while TCP
-and runtime wiring remain unavailable. This document describes implemented
-interfaces and their limits; it does not claim a working Raft cluster.
+The core remains follower-only. The bounded frame codec and TCP adapter are
+available for runtime integration.
 
 ## Dependency direction
 
@@ -29,6 +28,7 @@ or KV dependency. There is no Raft library dependency.
 | Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
+| TCP               | raft-transport send_with_deadline, send_async, tcp::serve                |
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
 | Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
 | Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
@@ -77,10 +77,9 @@ writes. Local status() is an inspection API: exposing cluster_status over the
 network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
-UnavailableStorage and UnavailableStateMachine. TCP transport and replication
-APIs also fail explicitly. The bounded request/response frame codec is implemented
-(see [transport.md](transport.md)). Logical log lookup is implemented in raft-core
-log.rs. Their owning PICs must replace the remaining stubs.
+UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
+bounded request and response frames (see [transport.md](transport.md)). Runtime
+integration will route these messages to the core.
 The runtime never treats returned effect order as proof of completion. A Persist
 effect's ID must equal its batch ID and be correlated with Persisted. The ordered
 storage worker implements execution and ID validation (see

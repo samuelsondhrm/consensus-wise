@@ -1,7 +1,7 @@
-# TCP/JSON frame codec
+# TCP/JSON transport
 
 `raft-transport::codec` encodes and decodes complete request and response frames.
-TCP connection handling is not implemented yet.
+`raft-transport::tcp` handles one framed request and response per TCP connection.
 
 ## Frame format
 
@@ -43,10 +43,34 @@ deserialized data. Encoding serializes through a limited writer, stopping before
 the buffered payload exceeds the limit rather than building an unlimited JSON
 buffer and rejecting it afterward. Successful encoding then adds the prefix.
 
-The codec accepts slices, not streams. Future TCP code must read the complete
-four-byte header, validate the length before allocating a body buffer, read that
-body fully under a deadline, then invoke the decoder. Partial TCP reads are not
-complete codec frames.
+## TCP exchange
+
+| API | Use |
+|---|---|
+| `send(address, request)` | Synchronous client with a ten-second deadline and the default frame limit |
+| `send_with_deadline(address, request, deadline)` | Synchronous client sharing an absolute deadline across attempts |
+| `send_async(address, request, deadline, max_frame_bytes)` | Asynchronous client with a configurable frame limit |
+| `tcp::serve(listener, options, handler)` | Serve an already-bound Tokio listener with a configurable connection limit and request timeout |
+
+The synchronous client creates a current-thread Tokio runtime for one exchange.
+Call it from synchronous code outside Tokio. The async client shares its
+absolute deadline across resolution, connection, frame write and frame read.
+On expiry the caller gets `TransportError::Timeout` and the connection is
+dropped. Tokio delegates hostname resolution to a blocking thread. An in-progress
+OS lookup can continue in the background after the caller's deadline.
+
+Both sides read the entire four-byte header, check the declared length before
+allocating a frame buffer, then read exactly the announced body. The listener
+passes the decoded request, peer address and connection deadline to the handler.
+The handler returns a `Response`. The transport adds the wire version and the
+request ID, and the client verifies that the returned ID matches. Once the
+response is written, the connection closes.
+
+The listener's deadline starts at accept and covers the read, handler and write.
+When active tasks reach the configured limit, additional connections wait in the
+OS listen backlog. A malformed or timed-out connection is closed on its own.
+Dropping the listener future cancels its active connection tasks. The server
+binary will use this listener when the Raft actor is wired.
 
 ## Verification
 
@@ -60,6 +84,7 @@ cargo test -p raft-transport --locked
 The transport tests cover golden fixtures, all request methods and response
 variants, operation aliases, Unicode/escaped values, malformed headers and
 payloads, unsupported versions, exact/default/configured size limits, and a
-maximum-size command wrapped in AppendEntries. The integration fixture target
-continues to check compatibility with shared domain types. These checks do not
-claim a running TCP service or Raft cluster.
+maximum-size command wrapped in AppendEntries. The TCP tests use loopback
+connections to cover synchronous and async clients, partial frames, invalid
+lengths, request ID correlation, shared deadlines and connection capacity.
+Their handlers exercise transport independently of Raft consensus.

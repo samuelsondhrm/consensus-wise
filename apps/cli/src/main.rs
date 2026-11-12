@@ -183,7 +183,7 @@ impl Args {
             if Instant::now() >= deadline {
                 return Err("deadline expired".into());
             }
-            match raft_transport::send(address, &envelope) {
+            match raft_transport::send_with_deadline(address, &envelope, deadline) {
                 Ok(reply) => return Ok(reply.response),
                 Err(error) => {
                     eprintln!("{address}: {error}");

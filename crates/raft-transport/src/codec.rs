@@ -6,7 +6,7 @@ use std::io::{self, Write};
 /// Maximum JSON payload length; the four-byte prefix is not included.
 pub const MAX_FRAME_BYTES: usize = 1_048_576;
 pub const WIRE_VERSION: u32 = 1;
-const HEADER_BYTES: usize = 4;
+pub(crate) const HEADER_BYTES: usize = 4;
 
 /// # Errors
 /// Rejects malformed, oversized or unsupported-version request frames.
@@ -103,13 +103,7 @@ fn decode<T: DeserializeOwned>(
         .get(..HEADER_BYTES)
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| TransportError::InvalidFrame("truncated frame header".into()))?;
-    let payload_len = usize::try_from(u32::from_be_bytes(header))
-        .map_err(|_| TransportError::InvalidFrame("frame length does not fit usize".into()))?;
-    if payload_len > max_payload_bytes {
-        return Err(TransportError::InvalidFrame(
-            "frame payload exceeds limit".into(),
-        ));
-    }
+    let payload_len = payload_length(header, max_payload_bytes)?;
     let payload = frame
         .get(HEADER_BYTES..)
         .filter(|payload| payload.len() == payload_len)
@@ -118,6 +112,20 @@ fn decode<T: DeserializeOwned>(
         .map_err(|error| TransportError::InvalidFrame(format!("invalid UTF-8 payload: {error}")))?;
     serde_json::from_slice(payload)
         .map_err(|error| TransportError::InvalidFrame(format!("invalid JSON envelope: {error}")))
+}
+
+pub(crate) fn payload_length(
+    header: [u8; HEADER_BYTES],
+    max_payload_bytes: usize,
+) -> Result<usize, TransportError> {
+    let length = usize::try_from(u32::from_be_bytes(header))
+        .map_err(|_| TransportError::InvalidFrame("frame length does not fit usize".into()))?;
+    if length > max_payload_bytes {
+        return Err(TransportError::InvalidFrame(
+            "frame payload exceeds limit".into(),
+        ));
+    }
+    Ok(length)
 }
 
 fn encode<T: Serialize>(message: &T, max_payload_bytes: usize) -> Result<Vec<u8>, TransportError> {

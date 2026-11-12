@@ -62,9 +62,9 @@ cargo run -p raft-server --locked -- --config configs/node.example.json
 cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute ping
 ```
 
-Both invocations currently exit with an explicit unsupported error. The
-configuration file can be validated independently; these commands do not yet
-start a cluster or execute a KV request:
+The client sends TCP requests to a seed address. Server startup currently reports
+that the Raft runtime is unavailable. Configuration validation is available
+through the check-only command below.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config
