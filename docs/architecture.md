@@ -80,12 +80,27 @@ Storage and application traits have explicit unavailable defaults, implemented b
 UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
 bounded request and response frames (see [transport.md](transport.md)).
 
-## Actor and effect dispatch
+## Durable startup
 
-`serve_node` accepts a bound listener and a storage worker with its recovered
-state. It restores KV at the recovered snapshot boundary and constructs the
-core before serving TCP. The caller selects an initial election delay from the
-configured range. Durable server startup will supply these inputs.
+`raft_runtime::run` validates the configuration, creates a Tokio runtime and
+registers shutdown signals. On the storage worker, startup opens and exclusively
+locks `.raft.lock` in the data directory before it calls `FileStorage::recover`.
+Recovery checks the configured cluster and node identity and replays the WAL.
+After recovery succeeds, the runtime binds the configured listener and samples
+the initial election delay from the configured range. `serve_node_until` restores
+KV at the recovered snapshot boundary if a snapshot is available, constructs the
+core, and starts accepting requests. The current disk backend recovers WAL state.
+Disk snapshot recovery is part of the snapshot integration.
+
+Storage or bind errors exit startup with a nonzero status. The worker owns the
+lock alongside its backend, so cancellation cannot release the lock while the
+backend is still running. On Unix, SIGINT and SIGTERM resolve the actor's
+shutdown future. On Windows, Ctrl+C resolves that future.
+
+The `--check-config` command exits after validation, before runtime startup or
+directory and socket operations. See [configuration](../configs/README.md).
+
+## Actor and effect dispatch
 
 One actor owns the core and KV state. TCP handlers submit decoded requests
 through bounded ingress and await a reply on a oneshot channel. The actor assigns
@@ -146,21 +161,12 @@ When the actor already failed, the original error is returned and any drain
 failure is also logged. An in-progress storage call must return before the
 worker can finish shutdown.
 
-The process will pass its shutdown signal into this API when durable startup
-is wired.
-
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
 validation and serialized format before implementing persistence. The frame codec
 validates wire version, payload bounds and UTF-8/JSON envelopes. Request identity
 and application admission validation remain separate from framing; decoding a
 request is not evidence that it can be proposed or applied.
-
-Runtime configuration loading and validation are implemented independently of
-the actor (see [configuration](../configs/README.md)). The server validates its
-configuration before startup; `--check-config` exits after that validation without
-opening sockets or modifying data. The server binary will call the actor after
-durable startup is wired.
 
 ## Simulator use
 

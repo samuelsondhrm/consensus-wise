@@ -34,6 +34,7 @@ view is derived from the log, not stored.
 
 ```
 <data_dir>/
+  .raft.lock       server process lock
   meta.json        written once at bootstrap, never rewritten
   wal.log          single WAL file, records appended in order
   snapshots/       published snapshots (S4)
@@ -43,6 +44,11 @@ view is derived from the log, not stored.
 is opened with the configured cluster_id/node_id; `recover()` fails closed if either
 differs or the version is unknown. Missing `meta.json` with an empty directory means
 bootstrap; missing `meta.json` next to an existing WAL is corruption.
+
+Server startup takes an exclusive OS file lock on `.raft.lock` before opening
+the backend. The worker holds it for the backend's lifetime. The file remains
+on disk and the OS releases the lock when the worker closes the handle or the
+process exits. Keep the lock file in place while a node is running.
 
 ## WAL record (format version 1)
 
@@ -105,8 +111,9 @@ Same synchronous `Storage` API and the same record bytes as the disk WAL.
 
 ## Disk backend
 
-`FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)` does no I/O;
-it is meant to be the `StorageWorker::start` factory. `recover()` then:
+`FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)` does no
+I/O. The server's `StorageWorker::start` factory acquires the lock and constructs
+the backend. The worker then calls `recover()` for the following steps.
 
 1. creates `data_dir` if needed;
 2. validates `meta.json` (version, cluster_id, node_id), or bootstraps it when neither

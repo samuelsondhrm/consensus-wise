@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 #[derive(Debug, Parser)]
-#[command(about = "Raft KV server (service unavailable)")]
+#[command(about = "Raft KV server")]
 struct Args {
     /// Node configuration file.
     #[arg(long)]
@@ -25,8 +25,8 @@ fn main() -> ExitCode {
 }
 
 fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
-    let config = raft_runtime::config::NodeConfig::load(&args.config)?;
     if args.check_config {
+        let config = raft_runtime::config::NodeConfig::load(&args.config)?;
         println!("configuration valid for node {}", config.node_id.as_ref());
         return Ok(());
     }

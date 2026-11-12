@@ -10,5 +10,10 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
-raft-types.workspace = true
 raft-runtime.workspace = true
+
+[dev-dependencies]
+raft-storage.workspace = true
+raft-transport.workspace = true
+raft-types.workspace = true
+serde_json.workspace = true
