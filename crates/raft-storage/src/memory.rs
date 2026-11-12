@@ -1,15 +1,20 @@
 //! In-memory backend with the ordered durability semantics of the disk WAL.
-use raft_types::{Configuration, PersistBatch, RecoveredState, StorageError, StorageReceipt};
+use raft_types::{
+    Configuration, PersistBatch, RecoveredState, SnapshotMeta, SnapshotReceipt, StorageError,
+    StorageReceipt,
+};
 
-use crate::Storage;
-use crate::wal::{WalState, decode_records, encode_record};
+use crate::snapshot::{self, verify_snapshot};
+use crate::wal::{WalState, encode_record};
+use crate::{SnapshotChunk, Storage};
 
-/// A failure injected into the next `persist` call.
+/// A failure injected into the next `persist` or `publish_snapshot` call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
     /// Nothing is written.
     Write,
-    /// The record is written but never synced, so `crash` discards it.
+    /// `persist`: the record is written but never synced, so `crash` discards it.
+    /// `publish_snapshot`: the snapshot is published but the WAL is not rewritten.
     Sync,
 }
 
@@ -22,6 +27,7 @@ pub struct MemoryStorage {
     written: Vec<u8>,
     synced: usize,
     state: WalState,
+    snapshot: Option<(SnapshotMeta, Vec<u8>)>,
     next_fault: Option<Fault>,
     failed: bool,
 }
@@ -34,6 +40,7 @@ impl MemoryStorage {
             written: Vec::new(),
             synced: 0,
             state: WalState::default(),
+            snapshot: None,
             next_fault: None,
             failed: false,
         }
@@ -63,18 +70,67 @@ impl MemoryStorage {
 
 impl Storage for MemoryStorage {
     fn recover(&mut self) -> Result<RecoveredState, StorageError> {
-        let decoded = decode_records(&self.written)?;
-        let state = WalState::replay(&decoded.batches)?;
-        self.written.truncate(decoded.valid_len);
-        self.synced = decoded.valid_len;
-        self.state = state.clone();
+        let published = self
+            .snapshot
+            .as_ref()
+            .map(|(meta, bytes)| (meta.clone(), bytes.as_slice()));
+        let recovered = snapshot::recover(&self.written, published)?;
+        self.written.truncate(recovered.valid_len);
+        self.synced = recovered.valid_len;
+        self.state = recovered.state.clone();
         self.failed = false;
         Ok(RecoveredState {
-            hard_state: state.hard_state,
-            snapshot: None,
-            log: state.log,
+            hard_state: recovered.state.hard_state,
+            snapshot: recovered.snapshot,
+            log: recovered.state.log,
             initial_configuration: self.initial_configuration.clone(),
         })
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        bytes: &[u8],
+    ) -> Result<SnapshotReceipt, StorageError> {
+        if self.failed {
+            return Err(StorageError::Io(
+                "storage must be recovered before writing again".into(),
+            ));
+        }
+        verify_snapshot(meta, bytes)?;
+        let mut next = self.state.clone();
+        snapshot::check_newer(&next, meta)?;
+        next.compact(meta.last_included_index, meta.last_included_term)?;
+        let record = next.base_record()?;
+        match self.next_fault.take() {
+            Some(Fault::Write) => {
+                self.failed = true;
+                return Err(StorageError::Io("injected snapshot write failure".into()));
+            }
+            Some(Fault::Sync) => {
+                self.snapshot = Some((meta.clone(), bytes.to_vec()));
+                self.failed = true;
+                return Err(StorageError::Io("injected WAL rewrite failure".into()));
+            }
+            None => {}
+        }
+        self.snapshot = Some((meta.clone(), bytes.to_vec()));
+        self.synced = record.len();
+        self.written = record;
+        self.state = next;
+        Ok(SnapshotReceipt {
+            snapshot_id: meta.snapshot_id.clone(),
+            durable_log_end: self.state.last_index(),
+        })
+    }
+
+    fn read_snapshot(&mut self, request: &SnapshotChunk) -> Result<Vec<u8>, StorageError> {
+        match &self.snapshot {
+            Some((meta, bytes)) if meta.snapshot_id == request.id => {
+                snapshot::chunk(bytes, request.offset, request.max_bytes)
+            }
+            _ => Err(snapshot::not_current(&request.id)),
+        }
     }
 
     fn persist(&mut self, batch: &PersistBatch) -> Result<StorageReceipt, StorageError> {

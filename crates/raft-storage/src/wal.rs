@@ -4,7 +4,7 @@
 //! `payload_len: u32 | crc32: u32 | version: u8 | payload: [u8; payload_len]`.
 //! The CRC-32 (IEEE) covers the version byte and the payload; the payload is
 //! the JSON encoding of the batch.
-use raft_types::{HardState, LogEntry, LogIndex, PersistBatch, StorageError};
+use raft_types::{EffectId, HardState, LogEntry, LogIndex, PersistBatch, StorageError, Term};
 
 pub const WAL_FORMAT_VERSION: u8 = 1;
 
@@ -99,17 +99,25 @@ fn crc32(bytes: &[u8]) -> u32 {
 }
 
 /// Durable hard state and log, rebuilt by replaying batches in WAL order.
+/// `log` holds the entries after `base`; `base` is 0 until a compaction.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WalState {
     pub hard_state: HardState,
+    pub base: LogIndex,
     pub log: Vec<LogEntry>,
 }
 
 impl WalState {
+    /// A compacted WAL starts with a record truncating from `base + 1`, which
+    /// sets the base; every other record must continue the log.
+    ///
     /// # Errors
     /// `Corruption` when the durable records break term, vote or log continuity.
     pub fn replay(batches: &[PersistBatch]) -> Result<Self, StorageError> {
         let mut state = Self::default();
+        if let Some(from) = batches.first().and_then(|batch| batch.truncate_from) {
+            state.base = LogIndex(from.0.saturating_sub(1));
+        }
         for batch in batches {
             state
                 .check(batch)
@@ -121,7 +129,51 @@ impl WalState {
 
     #[must_use]
     pub fn last_index(&self) -> LogIndex {
-        self.log.last().map_or(LogIndex(0), |entry| entry.index)
+        self.log.last().map_or(self.base, |entry| entry.index)
+    }
+
+    #[must_use]
+    pub fn term_at(&self, index: LogIndex) -> Option<Term> {
+        self.log
+            .iter()
+            .find(|entry| entry.index == index)
+            .map(|entry| entry.term)
+    }
+
+    /// Moves the base to a snapshot boundary. Entries after it are kept only
+    /// when the local entry at the boundary has the snapshot's term (or the
+    /// base is already there); otherwise the whole suffix is discarded.
+    ///
+    /// # Errors
+    /// `InvalidBatch` when `index` is below the current base.
+    pub fn compact(&mut self, index: LogIndex, term: Term) -> Result<(), StorageError> {
+        if index < self.base {
+            return Err(invalid(&format!(
+                "snapshot boundary {} is below WAL base {}",
+                index.0, self.base.0
+            )));
+        }
+        if index == self.base || self.term_at(index) == Some(term) {
+            self.log.retain(|entry| entry.index > index);
+        } else {
+            self.log.clear();
+        }
+        self.base = index;
+        Ok(())
+    }
+
+    /// The single record of a rewritten WAL: latest hard state plus the
+    /// retained suffix, starting at `base + 1`.
+    ///
+    /// # Errors
+    /// Fails when the record cannot be encoded.
+    pub fn base_record(&self) -> Result<Vec<u8>, StorageError> {
+        encode_record(&PersistBatch {
+            effect_id: EffectId(0),
+            hard_state: Some(self.hard_state.clone()),
+            truncate_from: Some(LogIndex(self.base.0 + 1)),
+            entries: self.log.clone(),
+        })
     }
 
     /// Rejects batches that would make the durable state unsafe or unreadable.
@@ -144,7 +196,7 @@ impl WalState {
         }
         let next_index = self.last_index().0 + 1;
         let start = match batch.truncate_from {
-            Some(from) if from.0 == 0 || from.0 > next_index => {
+            Some(from) if from <= self.base || from.0 > next_index => {
                 return Err(invalid(&format!(
                     "truncation from {} outside log ending at {}",
                     from.0,

@@ -1,20 +1,26 @@
-//! Filesystem backend: `meta.json` identity file plus one append-only WAL.
+//! Filesystem backend: `meta.json` identity file, one append-only WAL and the
+//! published snapshot.
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use raft_types::{
-    Configuration, NodeId, PersistBatch, RecoveredState, StorageError, StorageReceipt,
+    Configuration, NodeId, PersistBatch, RecoveredState, SnapshotMeta, SnapshotReceipt,
+    StorageError, StorageReceipt,
 };
 use serde::{Deserialize, Serialize};
 
-use crate::Storage;
-use crate::wal::{WalState, decode_records, encode_record};
+use crate::snapshot::{self, check_id, verify_snapshot};
+use crate::wal::{WalState, encode_record};
+use crate::{SnapshotChunk, Storage};
 
 pub const META_FORMAT_VERSION: u32 = 1;
 const META_FILE: &str = "meta.json";
-const META_TEMP_FILE: &str = "meta.json.tmp";
 const WAL_FILE: &str = "wal.log";
+const SNAPSHOT_DIR: &str = "snapshots";
+const MANIFEST_FILE: &str = "current.json";
+const TEMP_SUFFIX: &str = ".tmp";
+const SNAPSHOT_SUFFIX: &str = ".snap";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -25,7 +31,7 @@ struct Meta {
 }
 
 /// Every acknowledged batch was fsynced before its receipt. Opening does no I/O;
-/// `recover` bootstraps or validates the directory and must succeed before `persist`.
+/// `recover` bootstraps or validates the directory and must succeed before writes.
 #[derive(Debug)]
 pub struct FileStorage {
     dir: PathBuf,
@@ -33,6 +39,7 @@ pub struct FileStorage {
     initial_configuration: Configuration,
     wal: Option<File>,
     state: WalState,
+    snapshot_id: Option<String>,
 }
 
 impl FileStorage {
@@ -53,12 +60,16 @@ impl FileStorage {
             initial_configuration,
             wal: None,
             state: WalState::default(),
+            snapshot_id: None,
         }
+    }
+
+    fn snapshot_dir(&self) -> PathBuf {
+        self.dir.join(SNAPSHOT_DIR)
     }
 
     fn check_identity(&self) -> Result<(), StorageError> {
         let meta_path = self.dir.join(META_FILE);
-        let wal_path = self.dir.join(WAL_FILE);
         match fs::read(&meta_path) {
             Ok(bytes) => {
                 let found: Meta = serde_json::from_slice(&bytes).map_err(|error| {
@@ -82,54 +93,96 @@ impl FileStorage {
                 Ok(())
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                if wal_path.try_exists().map_err(io_error("check WAL"))? {
-                    return Err(StorageError::Corruption(
-                        "WAL exists without meta.json".into(),
-                    ));
+                for existing in [
+                    self.dir.join(WAL_FILE),
+                    self.snapshot_dir().join(MANIFEST_FILE),
+                ] {
+                    if existing
+                        .try_exists()
+                        .map_err(io_error("check data directory"))?
+                    {
+                        return Err(StorageError::Corruption(format!(
+                            "{} exists without meta.json",
+                            existing.display()
+                        )));
+                    }
                 }
-                self.bootstrap()
+                let bytes = serde_json::to_vec(&self.meta)
+                    .map_err(|error| StorageError::Io(format!("encode meta.json: {error}")))?;
+                write_atomic(&self.dir, META_FILE, &bytes)
             }
             Err(error) => Err(io_error("read meta.json")(error)),
         }
     }
 
-    fn bootstrap(&self) -> Result<(), StorageError> {
-        let bytes = serde_json::to_vec(&self.meta)
-            .map_err(|error| StorageError::Io(format!("encode meta.json: {error}")))?;
-        let temp = self.dir.join(META_TEMP_FILE);
-        let mut file = File::create(&temp).map_err(io_error("create meta.json"))?;
-        file.write_all(&bytes)
-            .map_err(io_error("write meta.json"))?;
-        file.sync_all().map_err(io_error("sync meta.json"))?;
-        fs::rename(&temp, self.dir.join(META_FILE)).map_err(io_error("publish meta.json"))?;
-        sync_dir(&self.dir)
+    fn read_published(&self) -> Result<Option<(SnapshotMeta, Vec<u8>)>, StorageError> {
+        let dir = self.snapshot_dir();
+        let manifest = match fs::read(dir.join(MANIFEST_FILE)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(io_error("read snapshot manifest")(error)),
+        };
+        let meta: SnapshotMeta = serde_json::from_slice(&manifest)
+            .map_err(|error| StorageError::Corruption(format!("snapshot manifest: {error}")))?;
+        check_id(&meta.snapshot_id).map_err(|error| StorageError::Corruption(error.to_string()))?;
+        let bytes = fs::read(dir.join(snapshot_file(&meta.snapshot_id))).map_err(|error| {
+            StorageError::Corruption(format!(
+                "published snapshot {} is unreadable: {error}",
+                meta.snapshot_id
+            ))
+        })?;
+        Ok(Some((meta, bytes)))
+    }
+
+    /// Removes temp files and superseded snapshots left by an interrupted publish.
+    fn remove_leftovers(&self) -> Result<(), StorageError> {
+        let keep = self.snapshot_id.as_deref().map(snapshot_file);
+        for dir in [self.dir.clone(), self.snapshot_dir()] {
+            for entry in fs::read_dir(&dir).map_err(io_error("list data directory"))? {
+                let name = entry
+                    .map_err(io_error("list data directory"))?
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned();
+                let superseded = dir != self.dir
+                    && name.ends_with(SNAPSHOT_SUFFIX)
+                    && keep.as_deref() != Some(name.as_str());
+                if name.ends_with(TEMP_SUFFIX) || superseded {
+                    fs::remove_file(dir.join(&name)).map_err(io_error("remove leftover file"))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn not_recovered() -> StorageError {
+        StorageError::Io("storage must be recovered before writing".into())
     }
 }
 
 impl Storage for FileStorage {
     fn recover(&mut self) -> Result<RecoveredState, StorageError> {
         self.wal = None;
-        fs::create_dir_all(&self.dir).map_err(io_error("create data directory"))?;
+        fs::create_dir_all(self.snapshot_dir()).map_err(io_error("create data directory"))?;
         self.check_identity()?;
+        let published = self.read_published()?;
 
         let wal_path = self.dir.join(WAL_FILE);
         let created = !wal_path.try_exists().map_err(io_error("check WAL"))?;
-        let mut wal = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&wal_path)
-            .map_err(io_error("open WAL"))?;
+        let mut wal = open_wal(&wal_path)?;
         if created {
             sync_dir(&self.dir)?;
         }
         let mut bytes = Vec::new();
         wal.read_to_end(&mut bytes).map_err(io_error("read WAL"))?;
-        let decoded = decode_records(&bytes)?;
-        let state = WalState::replay(&decoded.batches)?;
-        if decoded.valid_len < bytes.len() {
-            let valid_len = u64::try_from(decoded.valid_len)
+        let recovered = snapshot::recover(
+            &bytes,
+            published
+                .as_ref()
+                .map(|(meta, bytes)| (meta.clone(), bytes.as_slice())),
+        )?;
+        if recovered.valid_len < bytes.len() {
+            let valid_len = u64::try_from(recovered.valid_len)
                 .map_err(|_| StorageError::Corruption("WAL length exceeds u64".into()))?;
             wal.set_len(valid_len)
                 .map_err(io_error("truncate torn WAL record"))?;
@@ -137,21 +190,21 @@ impl Storage for FileStorage {
         }
         wal.seek(SeekFrom::End(0)).map_err(io_error("seek WAL"))?;
 
+        self.snapshot_id = published.map(|(meta, _)| meta.snapshot_id);
+        self.remove_leftovers()?;
         self.wal = Some(wal);
-        self.state = state.clone();
+        self.state = recovered.state.clone();
         Ok(RecoveredState {
-            hard_state: state.hard_state,
-            snapshot: None,
-            log: state.log,
+            hard_state: recovered.state.hard_state,
+            snapshot: recovered.snapshot,
+            log: recovered.state.log,
             initial_configuration: self.initial_configuration.clone(),
         })
     }
 
     fn persist(&mut self, batch: &PersistBatch) -> Result<StorageReceipt, StorageError> {
         let Some(wal) = self.wal.as_mut() else {
-            return Err(StorageError::Io(
-                "storage must be recovered before writing".into(),
-            ));
+            return Err(Self::not_recovered());
         };
         self.state.check(batch)?;
         let record = encode_record(batch)?;
@@ -170,6 +223,96 @@ impl Storage for FileStorage {
             durable_log_end: self.state.last_index(),
         })
     }
+
+    /// Publishes the snapshot file, then the manifest, then rewrites the WAL.
+    /// A crash between steps recovers the old snapshot, or the new snapshot
+    /// with an old WAL whose entries at or below the boundary are ignored.
+    fn publish_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        bytes: &[u8],
+    ) -> Result<SnapshotReceipt, StorageError> {
+        if self.wal.is_none() {
+            return Err(Self::not_recovered());
+        }
+        verify_snapshot(meta, bytes)?;
+        snapshot::check_newer(&self.state, meta)?;
+        let mut next = self.state.clone();
+        next.compact(meta.last_included_index, meta.last_included_term)?;
+        let record = next.base_record()?;
+        let manifest = serde_json::to_vec(meta)
+            .map_err(|error| StorageError::Io(format!("encode snapshot manifest: {error}")))?;
+
+        // Closed before the rename replaces it; stays closed if any step fails.
+        self.wal = None;
+        let snapshot_dir = self.snapshot_dir();
+        write_atomic(&snapshot_dir, &snapshot_file(&meta.snapshot_id), bytes)?;
+        write_atomic(&snapshot_dir, MANIFEST_FILE, &manifest)?;
+        write_atomic(&self.dir, WAL_FILE, &record)?;
+        let mut wal = open_wal(&self.dir.join(WAL_FILE))?;
+        wal.seek(SeekFrom::End(0)).map_err(io_error("seek WAL"))?;
+
+        if let Some(old) = self.snapshot_id.replace(meta.snapshot_id.clone()) {
+            // Best effort: recover() removes anything left behind.
+            let _ = fs::remove_file(snapshot_dir.join(snapshot_file(&old)));
+        }
+        self.wal = Some(wal);
+        self.state = next;
+        Ok(SnapshotReceipt {
+            snapshot_id: meta.snapshot_id.clone(),
+            durable_log_end: self.state.last_index(),
+        })
+    }
+
+    fn read_snapshot(&mut self, request: &SnapshotChunk) -> Result<Vec<u8>, StorageError> {
+        if self.snapshot_id.as_deref() != Some(request.id.as_str()) {
+            return Err(snapshot::not_current(&request.id));
+        }
+        let mut file = File::open(self.snapshot_dir().join(snapshot_file(&request.id)))
+            .map_err(io_error("open snapshot"))?;
+        let len = file
+            .metadata()
+            .map_err(io_error("read snapshot length"))?
+            .len();
+        if request.offset > len {
+            return Err(StorageError::InvalidBatch(format!(
+                "snapshot offset {} is past {len} bytes",
+                request.offset
+            )));
+        }
+        file.seek(SeekFrom::Start(request.offset))
+            .map_err(io_error("seek snapshot"))?;
+        let mut chunk = Vec::new();
+        file.take(request.max_bytes as u64)
+            .read_to_end(&mut chunk)
+            .map_err(io_error("read snapshot"))?;
+        Ok(chunk)
+    }
+}
+
+fn snapshot_file(id: &str) -> String {
+    format!("{id}{SNAPSHOT_SUFFIX}")
+}
+
+fn open_wal(path: &Path) -> Result<File, StorageError> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)
+        .map_err(io_error("open WAL"))
+}
+
+/// Write to a temp file, fsync, rename over `name`, then fsync the directory.
+fn write_atomic(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), StorageError> {
+    let temp = dir.join(format!("{name}{TEMP_SUFFIX}"));
+    let mut file = File::create(&temp).map_err(io_error("create temp file"))?;
+    file.write_all(bytes).map_err(io_error("write temp file"))?;
+    file.sync_all().map_err(io_error("sync temp file"))?;
+    drop(file);
+    fs::rename(&temp, dir.join(name)).map_err(io_error("publish file"))?;
+    sync_dir(dir)
 }
 
 fn io_error(context: &'static str) -> impl Fn(io::Error) -> StorageError {
@@ -287,7 +430,7 @@ mod tests {
         let meta: Meta = serde_json::from_slice(&fs::read(dir.0.join(META_FILE))?)?;
         assert_eq!(meta, open(&dir)?.meta);
         assert_eq!(fs::read(dir.wal())?, b"");
-        assert!(!dir.0.join(META_TEMP_FILE).exists());
+        assert!(!dir.0.join(format!("{META_FILE}{TEMP_SUFFIX}")).exists());
         Ok(())
     }
 
