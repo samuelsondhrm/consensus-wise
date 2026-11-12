@@ -24,6 +24,8 @@ or KV dependency. There is no Raft library dependency.
 | Quorum            | has_quorum(&Configuration, &BTreeSet<NodeId>) -> bool                     |
 | Storage           | Storage::{recover, persist, publish_snapshot, read_snapshot}              |
 | Memory storage    | MemoryStorage::{new, fail_next, crash, written, synced}                   |
+| Disk storage      | FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)  |
+| Replication       | follower_append, next_batch, Progress, advance_commit (raft-core)         |
 | Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
