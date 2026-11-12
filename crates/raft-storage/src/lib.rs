@@ -1,7 +1,9 @@
 //! Ordered storage worker API, executed off the async runtime.
+mod file;
 mod memory;
 pub mod wal;
 
+pub use file::{FileStorage, META_FORMAT_VERSION};
 pub use memory::{Fault, MemoryStorage};
 
 use raft_types::{
