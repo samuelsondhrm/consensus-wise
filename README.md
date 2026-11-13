@@ -62,9 +62,11 @@ cargo run -p raft-server --locked -- --config configs/node.example.json
 cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute ping
 ```
 
-Both invocations currently exit with an explicit unsupported error. The
-configuration file can be validated independently; these commands do not yet
-start a cluster or execute a KV request:
+The server locks its data directory, recovers the on-disk Raft state, then
+serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
+The current core replies with `not_leader` and stops at its first election
+timeout with `unsupported: election transitions`. Use the server process test
+to exercise startup and restart while election is under development.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config
@@ -72,6 +74,12 @@ cargo run -p raft-server --locked -- --config configs/node.example.json --check-
 
 This check-only command exits successfully for valid configuration without
 starting the runtime. See [configuration](configs/README.md) for validation rules.
+
+The server tests cover disk recovery and process restart.
+
+```sh
+cargo test -p raft-server --test config --locked
+```
 
 ### Tests and checks
 

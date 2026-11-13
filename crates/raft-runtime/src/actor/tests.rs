@@ -1,0 +1,712 @@
+use super::*;
+use raft_storage::{Fault, MemoryStorage, Storage};
+use raft_transport::{
+    codec::WIRE_VERSION,
+    protocol::{RequestEnvelope, ResponseResult},
+};
+use raft_types::{
+    ClientCommand, ClientResponse, EffectId, LeaderHint, LogIndex, Operation, PersistBatch,
+    RequestKey, Role, RpcResponse, StorageReceipt, StructuredEvent, VoteRequest, VoteResponse,
+};
+use std::net::SocketAddr;
+use tokio::{task::JoinHandle, time::timeout};
+
+type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
+const WAIT: Duration = Duration::from_secs(3);
+
+fn config() -> Result<NodeConfig, ConfigError> {
+    NodeConfig::from_json(include_bytes!("../../../../configs/node.example.json"))
+}
+
+async fn memory(config: &NodeConfig) -> Result<(StorageWorker, RecoveredState), WorkerError> {
+    let initial = config.initial_configuration.clone();
+    StorageWorker::start(config.limits.actor_channel_capacity, move || {
+        Ok(MemoryStorage::new(initial))
+    })
+    .await
+}
+
+fn ping() -> Request {
+    Request::Execute {
+        key: RequestKey {
+            client_id: "client".into(),
+            request_id: "1".into(),
+        },
+        command: ClientCommand::Single(Operation::Ping {}),
+    }
+}
+
+async fn exchange(address: SocketAddr, request: Request) -> Result<Response, TransportError> {
+    let envelope = RequestEnvelope {
+        version: WIRE_VERSION,
+        id: "wire-id".into(),
+        request,
+    };
+    Ok(send_async(
+        &address.to_string(),
+        &envelope,
+        Instant::now() + WAIT,
+        1_048_576,
+    )
+    .await?
+    .response)
+}
+
+struct Script<F> {
+    step: F,
+    addresses: BTreeMap<NodeId, String>,
+    status: CoreStatus,
+}
+
+impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
+    fn step(&mut self, event: RaftEvent) -> Vec<Effect> {
+        (self.step)(event)
+    }
+
+    fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError> {
+        Ok(self.addresses.get(peer).cloned())
+    }
+
+    fn status(&self) -> Result<CoreStatus, LogError> {
+        Ok(self.status.clone())
+    }
+}
+
+fn follower_status(config: &NodeConfig) -> CoreStatus {
+    CoreStatus {
+        role: Role::Follower,
+        term: Term(0),
+        leader_hint: LeaderHint::default(),
+        effective_configuration: config.initial_configuration.clone(),
+        committed_configuration: config.initial_configuration.clone(),
+        commit_index: LogIndex(0),
+        last_applied: LogIndex(0),
+        staged_learners: Vec::new(),
+    }
+}
+
+fn actor<F: FnMut(RaftEvent) -> Vec<Effect>>(
+    config: NodeConfig,
+    storage: StorageWorker,
+    step: F,
+) -> Actor<Script<F>> {
+    let status = follower_status(&config);
+    Actor::new(
+        config,
+        Script {
+            step,
+            addresses: BTreeMap::new(),
+            status,
+        },
+        KvStateMachine::default(),
+        storage,
+        Instant::now(),
+    )
+}
+
+async fn start<C: EventCore + Send + 'static>(
+    actor: Actor<C>,
+) -> std::io::Result<(SocketAddr, JoinHandle<Result<(), ActorError>>)> {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    Ok((address, tokio::spawn(actor.serve(listener, pending()))))
+}
+
+async fn next(
+    events: &mut mpsc::UnboundedReceiver<RaftEvent>,
+) -> Result<RaftEvent, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(timeout(WAIT, events.recv()).await?.ok_or("missing event")?)
+}
+
+fn not_leader(local_token: LocalToken) -> Effect {
+    Effect::ReplyClient {
+        local_token,
+        response: ClientResponse::NotLeader(LeaderHint::default()),
+    }
+}
+
+fn vote_request(node_id: NodeId) -> VoteRequest {
+    VoteRequest {
+        term: Term(2),
+        candidate_id: node_id,
+        last_log_index: LogIndex(0),
+        last_log_term: Term(0),
+    }
+}
+
+#[tokio::test]
+async fn real_core_routes_tcp_client_request_and_rejects_invalid_identity() -> TestResult {
+    let config = config()?;
+    let (storage, recovered) = memory(&config).await?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let delay = Millis(config.timing.election_max_ms);
+    let (stop, shutdown) = oneshot::channel();
+    let server = tokio::spawn(serve_node_until(
+        listener,
+        config,
+        storage,
+        recovered,
+        delay,
+        async {
+            let _ = shutdown.await;
+        },
+    ));
+    let invalid = Request::Execute {
+        key: RequestKey {
+            client_id: "client".into(),
+            request_id: "01".into(),
+        },
+        command: ClientCommand::Single(Operation::Ping {}),
+    };
+    assert!(
+        matches!(exchange(address, invalid).await?, Response::Error { error }
+        if error.code == ErrorCode::InvalidRequest && error.outcome == Outcome::NotSubmitted)
+    );
+    assert!(matches!(
+        exchange(address, ping()).await?,
+        Response::NotLeader {
+            retryable: true,
+            ..
+        }
+    ));
+    stop.send(()).map_err(|()| "shutdown receiver dropped")?;
+    timeout(WAIT, server).await???;
+    Ok(())
+}
+
+#[tokio::test]
+async fn wire_id_reuse_on_distinct_connections_routes_each_rpc_reply() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| {
+        let _ = tx.send(event.clone());
+        match event {
+            RaftEvent::RpcReceived {
+                rpc_id,
+                message: RpcRequest::Vote(request),
+                ..
+            } => {
+                vec![Effect::ReplyRpc {
+                    rpc_id,
+                    response: RpcResponse::Vote(VoteResponse {
+                        term: request.term,
+                        vote_granted: request.candidate_id.as_ref() == "candidate-a",
+                    }),
+                }]
+            }
+            _ => Vec::new(),
+        }
+    });
+    let (address, server) = start(actor).await?;
+    let a = NodeId::try_from("candidate-a".to_owned())?;
+    let b = NodeId::try_from("candidate-b".to_owned())?;
+    let (first, second) = tokio::join!(
+        exchange(address, Request::RequestVote(vote_request(a.clone()))),
+        exchange(address, Request::RequestVote(vote_request(b.clone()))),
+    );
+    assert!(matches!(
+        first?,
+        Response::Ok {
+            result: ResponseResult::Vote(VoteResponse {
+                vote_granted: true,
+                ..
+            })
+        }
+    ));
+    assert!(matches!(
+        second?,
+        Response::Ok {
+            result: ResponseResult::Vote(VoteResponse {
+                vote_granted: false,
+                ..
+            })
+        }
+    ));
+    let RaftEvent::RpcReceived {
+        rpc_id: id1,
+        from: from1,
+        ..
+    } = next(&mut events).await?
+    else {
+        return Err("first vote event missing".into());
+    };
+    let RaftEvent::RpcReceived {
+        rpc_id: id2,
+        from: from2,
+        ..
+    } = next(&mut events).await?
+    else {
+        return Err("second vote event missing".into());
+    };
+    assert_ne!(id1, id2);
+    assert_eq!(BTreeSet::from([from1, from2]), BTreeSet::from([a, b]));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn rearming_replaces_old_generation_and_keeps_other_timer() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => vec![
+            Effect::ArmTimer {
+                kind: TimerKind::Election,
+                generation: TimerGeneration(1),
+                delay: Millis(0),
+            },
+            Effect::ArmTimer {
+                kind: TimerKind::Election,
+                generation: TimerGeneration(2),
+                delay: Millis(20),
+            },
+            Effect::ArmTimer {
+                kind: TimerKind::Heartbeat,
+                generation: TimerGeneration(3),
+                delay: Millis(5),
+            },
+            not_leader(local_token),
+        ],
+        event => {
+            let _ = tx.send(event);
+            Vec::new()
+        }
+    });
+    let (address, server) = start(actor).await?;
+    exchange(address, ping()).await?;
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::TimerFired {
+            kind: TimerKind::Heartbeat,
+            generation: TimerGeneration(3),
+            ..
+        }
+    ));
+    assert!(matches!(next(&mut events).await?, RaftEvent::TimerFired {
+        kind: TimerKind::Election, generation: TimerGeneration(2), logical_time: LogicalTime(at),
+    } if at >= 20));
+    server.abort();
+    Ok(())
+}
+
+struct GatedStorage {
+    memory: MemoryStorage,
+    started: mpsc::UnboundedSender<EffectId>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl Storage for GatedStorage {
+    fn recover(&mut self) -> Result<RecoveredState, StorageError> {
+        self.memory.recover()
+    }
+
+    fn persist(&mut self, batch: &PersistBatch) -> Result<StorageReceipt, StorageError> {
+        self.started
+            .send(batch.effect_id)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        self.release
+            .recv_timeout(WAIT)
+            .map_err(|error| StorageError::Io(error.to_string()))?;
+        self.memory.persist(batch)
+    }
+}
+
+fn persist(id: u64) -> Effect {
+    Effect::Persist {
+        effect_id: EffectId(id),
+        batch: PersistBatch {
+            effect_id: EffectId(id),
+            hard_state: None,
+            truncate_from: None,
+            entries: Vec::new(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn actor_retries_full_worker_in_order_and_routes_reply_after_receipts() -> TestResult {
+    let mut config = config()?;
+    config.limits.actor_channel_capacity = 1;
+    let initial = config.initial_configuration.clone();
+    let (started, mut starts) = mpsc::unbounded_channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let (storage, _) = StorageWorker::start(1, move || {
+        Ok(GatedStorage {
+            memory: MemoryStorage::new(initial),
+            started,
+            release: gate,
+        })
+    })
+    .await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut token = None;
+    let actor = actor(config, storage, move |event| {
+        let _ = tx.send(event.clone());
+        match event {
+            RaftEvent::ClientReceived { local_token, .. } => {
+                token = Some(local_token);
+                vec![persist(1), persist(2)]
+            }
+            RaftEvent::Persisted {
+                effect_id: EffectId(2),
+                result: Ok(_),
+            } => token.take().map(not_leader).into_iter().collect(),
+            _ => Vec::new(),
+        }
+    });
+    let (address, server) = start(actor).await?;
+    let mut client = tokio::spawn(exchange(address, ping()));
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::ClientReceived { .. }
+    ));
+    assert_eq!(timeout(WAIT, starts.recv()).await?, Some(EffectId(1)));
+    assert!(timeout(Duration::ZERO, &mut client).await.is_err());
+    release.send(())?;
+    assert_eq!(timeout(WAIT, starts.recv()).await?, Some(EffectId(2)));
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::Persisted {
+            effect_id: EffectId(1),
+            result: Ok(_)
+        }
+    ));
+    assert!(timeout(Duration::ZERO, &mut client).await.is_err());
+    release.send(())?;
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::Persisted {
+            effect_id: EffectId(2),
+            result: Ok(_)
+        }
+    ));
+    assert!(matches!(
+        timeout(WAIT, client).await???,
+        Response::NotLeader { .. }
+    ));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn persistence_error_reaches_core_and_terminates_node() -> TestResult {
+    let config = config()?;
+    let initial = config.initial_configuration.clone();
+    let (storage, _) = StorageWorker::start(1, move || {
+        let mut storage = MemoryStorage::new(initial);
+        storage.fail_next(Fault::Sync);
+        Ok(storage)
+    })
+    .await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| {
+        let _ = tx.send(event.clone());
+        match event {
+            RaftEvent::ClientReceived { .. } => vec![persist(1)],
+            _ => Vec::new(),
+        }
+    });
+    let (address, server) = start(actor).await?;
+    let client = tokio::spawn(exchange(address, ping()));
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::ClientReceived { .. }
+    ));
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::Persisted {
+            effect_id: EffectId(1),
+            result: Err(_)
+        }
+    ));
+    assert!(matches!(
+        timeout(WAIT, server).await??,
+        Err(ActorError::Storage(_))
+    ));
+    assert!(timeout(WAIT, client).await??.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_drains_accepted_persist_and_reports_sync_failure() -> TestResult {
+    for fail_sync in [false, true] {
+        let mut config = config()?;
+        config.limits.actor_channel_capacity = 1;
+        let initial = config.initial_configuration.clone();
+        let (started, mut starts) = mpsc::unbounded_channel();
+        let (release, gate) = std::sync::mpsc::channel();
+        let (storage, _) = StorageWorker::start(1, move || {
+            let mut memory = MemoryStorage::new(initial);
+            if fail_sync {
+                memory.fail_next(Fault::Sync);
+            }
+            Ok(GatedStorage {
+                memory,
+                started,
+                release: gate,
+            })
+        })
+        .await?;
+        let actor = actor(config, storage, |event| match event {
+            RaftEvent::ClientReceived { .. } => vec![persist(1), persist(2)],
+            _ => Vec::new(),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let (stop, shutdown) = oneshot::channel();
+        let server = tokio::spawn(actor.serve(listener, async {
+            let _ = shutdown.await;
+        }));
+        let client = tokio::spawn(exchange(address, ping()));
+        assert_eq!(timeout(WAIT, starts.recv()).await?, Some(EffectId(1)));
+        stop.send(()).map_err(|()| "shutdown receiver dropped")?;
+
+        // The listener closes while the accepted write is still gated.
+        assert!(timeout(WAIT, client).await??.is_err());
+        assert!(
+            timeout(WAIT, tokio::net::TcpStream::connect(address))
+                .await?
+                .is_err()
+        );
+        assert!(!server.is_finished());
+        release.send(())?;
+
+        let result = timeout(WAIT, server).await??;
+        if fail_sync {
+            assert!(matches!(result, Err(ActorError::Storage(_))));
+        } else {
+            result?;
+        }
+        assert_eq!(timeout(WAIT, starts.recv()).await?, None);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn core_log_effect_does_not_interrupt_client_reply() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let fields = StructuredEvent {
+        event: "election_started".into(),
+        node_id: config.node_id.clone(),
+        status: CoreStatus {
+            role: Role::Candidate,
+            term: Term(1),
+            ..follower_status(&config)
+        },
+    };
+    let actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => vec![
+            Effect::EmitEvent {
+                structured_fields: fields.clone(),
+            },
+            not_leader(local_token),
+        ],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    assert!(matches!(
+        exchange(address, ping()).await?,
+        Response::NotLeader { .. }
+    ));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbound_rpc_preserves_term_generation_and_serializes_each_peer() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let peer_address = listener.local_addr()?.to_string();
+    let gate = Arc::new(Notify::new());
+    let release = Arc::clone(&gate);
+    let (tx, mut received) = mpsc::unbounded_channel();
+    let peer_server = tokio::spawn(serve(
+        listener,
+        ListenerOptions {
+            max_frame_bytes: 1_048_576,
+            max_connections: 2,
+            request_timeout: WAIT,
+        },
+        move |envelope, _, _| {
+            let gate = Arc::clone(&gate);
+            let _ = tx.send(envelope.id.clone());
+            async move {
+                if envelope.id == "raft-7" {
+                    gate.notified().await;
+                    Response::Ok {
+                        result: ResponseResult::Vote(VoteResponse {
+                            term: Term(3),
+                            vote_granted: false,
+                        }),
+                    }
+                } else {
+                    Response::NotLeader {
+                        leader_id: None,
+                        leader_address: None,
+                        retryable: true,
+                    }
+                }
+            }
+        },
+    ));
+    let mut config = config()?;
+    config.timing.rpc_timeout_ms = 1500;
+    let node_id = config.node_id.clone();
+    let (storage, _) = memory(&config).await?;
+    let peer = NodeId::try_from("peer".to_owned())?;
+    let target = peer.clone();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => {
+            let mut effects: Vec<_> = [7, 8]
+                .into_iter()
+                .map(|id| Effect::SendRpc {
+                    rpc_id: RpcId(id),
+                    peer: target.clone(),
+                    message: RpcRequest::Vote(vote_request(node_id.clone())),
+                    term: Term(2),
+                    generation: TimerGeneration(id + 10),
+                })
+                .collect();
+            effects.push(not_leader(local_token));
+            effects
+        }
+        event => {
+            let _ = tx.send(event);
+            Vec::new()
+        }
+    });
+    actor.core.addresses.insert(peer.clone(), peer_address);
+    let (address, server) = start(actor).await?;
+    exchange(address, ping()).await?;
+    assert_eq!(
+        timeout(WAIT, received.recv()).await?.as_deref(),
+        Some("raft-7")
+    );
+    assert!(
+        timeout(Duration::from_millis(30), received.recv())
+            .await
+            .is_err()
+    );
+    release.notify_one();
+    assert!(matches!(next(&mut events).await?, RaftEvent::RpcCompleted {
+        rpc_id: RpcId(7), peer: actual, sent_term: Term(2), generation: TimerGeneration(17),
+        result: Ok(RpcResponse::Vote(VoteResponse { term: Term(3), vote_granted: false })),
+    } if actual == peer));
+    assert_eq!(
+        timeout(WAIT, received.recv()).await?.as_deref(),
+        Some("raft-8")
+    );
+    assert!(matches!(next(&mut events).await?, RaftEvent::RpcCompleted {
+        rpc_id: RpcId(8), peer: actual, sent_term: Term(2), generation: TimerGeneration(18),
+        result: Err(TransportError::InvalidFrame(_)),
+    } if actual == peer));
+    server.abort();
+    peer_server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cancelled_and_expired_waiters_notify_core_and_release_capacity() -> TestResult {
+    let mut config = config()?;
+    config.limits.actor_channel_capacity = 1;
+    let (storage, _) = memory(&config).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut actor = actor(config, storage, move |event| {
+        let _ = tx.send(event);
+        Vec::new()
+    });
+    let (requests, mut inbox) = mpsc::channel(1);
+    let cancelled = Arc::new(Notify::new());
+    let ingress = Ingress {
+        requests,
+        cancelled: Arc::clone(&cancelled),
+    };
+    let server = tokio::spawn(async move { actor.run(&mut inbox, &cancelled).await });
+    let handle = ingress.clone();
+    let client = tokio::spawn(async move { handle.request(ping(), Instant::now() + WAIT).await });
+    let RaftEvent::ClientReceived {
+        local_token: first, ..
+    } = next(&mut events).await?
+    else {
+        return Err("first client was not admitted".into());
+    };
+    client.abort();
+    assert!(
+        matches!(next(&mut events).await?, RaftEvent::ClientExpired { local_token } if local_token == first)
+    );
+
+    let handle = ingress.clone();
+    let client = tokio::spawn(async move {
+        handle
+            .request(ping(), Instant::now() + Duration::from_millis(100))
+            .await
+    });
+    let RaftEvent::ClientReceived {
+        local_token: second,
+        ..
+    } = next(&mut events).await?
+    else {
+        return Err("second client was not admitted".into());
+    };
+    assert_ne!(first, second);
+    assert!(
+        matches!(timeout(WAIT, client).await??, Response::Error { error }
+        if error.code == ErrorCode::Timeout && error.outcome == Outcome::Unknown)
+    );
+    assert!(
+        matches!(next(&mut events).await?, RaftEvent::ClientExpired { local_token } if local_token == second)
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn full_ingress_rejects_before_proposal() -> TestResult {
+    let (requests, _inbox) = mpsc::channel(1);
+    let ingress = Ingress {
+        requests,
+        cancelled: Arc::new(Notify::new()),
+    };
+    let (reply, _receiver) = oneshot::channel();
+    let deadline = Instant::now() + WAIT;
+    ingress
+        .requests
+        .try_send(Inbound {
+            request: ping(),
+            deadline,
+            reply,
+        })
+        .map_err(|_| "empty queue rejected first request")?;
+    assert!(
+        matches!(ingress.request(ping(), deadline).await, Response::Error { error }
+        if error.code == ErrorCode::Busy && error.outcome == Outcome::NotSubmitted)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn unavailable_effect_stops_actor_without_acknowledging_client() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let actor = actor(config, storage, |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => vec![
+            Effect::ApplyCommitted {
+                entries: Vec::new(),
+            },
+            not_leader(local_token),
+        ],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    let client = tokio::spawn(exchange(address, ping()));
+    assert!(matches!(
+        timeout(WAIT, server).await??,
+        Err(ActorError::UnsupportedEffect("ApplyCommitted"))
+    ));
+    assert!(timeout(WAIT, client).await??.is_err());
+    Ok(())
+}

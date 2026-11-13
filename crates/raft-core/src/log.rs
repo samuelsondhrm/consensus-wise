@@ -157,6 +157,27 @@ impl Log {
         Ok(())
     }
 
+    /// First retained index holding `term`, scanning back from `from` while the
+    /// term stays the same. Never returns an index at or below the boundary.
+    #[must_use]
+    pub fn first_index_of_term(&self, from: LogIndex, term: Term) -> LogIndex {
+        let mut first = from;
+        while first.0 > self.boundary.0 + 1 && self.matches(LogIndex(first.0 - 1), term) {
+            first = LogIndex(first.0 - 1);
+        }
+        first
+    }
+
+    /// Last retained index holding `term`, if any.
+    #[must_use]
+    pub fn last_index_of_term(&self, term: Term) -> Option<LogIndex> {
+        self.entries
+            .iter()
+            .rev()
+            .find(|entry| entry.term == term)
+            .map(|entry| entry.index)
+    }
+
     /// Latest configuration in the log, committed or not.
     #[must_use]
     pub fn effective_configuration(&self) -> &Configuration {

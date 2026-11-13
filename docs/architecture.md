@@ -1,9 +1,7 @@
 # Architecture and implementation boundaries
 
-The core owns durable election semantics; replication, client authority and runtime
-integration remain separate work. The bounded frame codec is implemented, while TCP
-and runtime wiring remain unavailable. This document distinguishes core behavior
-from a working Raft cluster.
+The core remains follower-only. The runtime actor connects the TCP adapter to
+core events and the storage worker.
 
 ## Dependency direction
 
@@ -25,18 +23,23 @@ or KV dependency. There is no Raft library dependency.
 | Quorum            | has_quorum(&Configuration, &BTreeSet<NodeId>) -> bool                     |
 | Storage           | Storage::{recover, persist, publish_snapshot, read_snapshot}              |
 | Memory storage    | MemoryStorage::{new, fail_next, crash, written, synced}                   |
+| Disk storage      | FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)  |
+| Replication       | follower_append, next_batch, Progress, advance_commit (raft-core)         |
 | Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
+| TCP               | raft-transport send_with_deadline, send_async, tcp::serve                |
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
 | Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
-| Runtime           | run(&Path), execute_effect(&Effect), both unavailable                     |
+| Actor             | raft_runtime::actor::serve_node(listener, config, storage, recovered, election_delay) |
+| Server startup    | run(&Path), pending durable backend startup                               |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
 
 All shared IDs, log entries, commands, results, events/effects and status records
 come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
-nonempty strings at construction/decoding. RequestKey retains the frozen String
-fields; canonical decimal/sequence validation belongs to PIC3's admission boundary.
+nonempty strings at construction/decoding. The actor checks explicit request
+keys for a nonblank client ID and a canonical decimal request ID. Client sequence
+allocation and deduplication follow the client and application contracts.
 Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally
 use empty struct variants to encode empty JSON objects. Strlen accepts strlen but
 always encodes strln. Domain representations are reused by wire DTOs.
@@ -63,18 +66,14 @@ and status lookups propagate `LogError` rather than substituting a configuration
 Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
 snapshot bytes, with chunks staged in core memory, so there is no staged handle type.
-Storage backends will be opened with the configured cluster and node identity and
-validate it against meta.json on recovery. A memory backend exists (see storage.md);
-the disk backend does not yet. One PersistBatch is one
+The filesystem backend validates the configured cluster and node identity
+against meta.json during WAL recovery. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and
 publish_snapshot is the only compaction step.
 
-Timer generations and deadlines are supplied by the caller. LogicalTime and Millis
-use milliseconds within a process/simulation epoch; no real clock or random sampling
-occurs inside core. Runtime supplies randomized election delays through the
-`SelectElectionTimeout`/`ElectionTimeoutSelected` handshake, then executes the
-returned `ArmTimer`; the initial configured timer is armed on startup. Stale
-generations and early election timer deliveries do not start elections.
+LogicalTime and Millis use milliseconds within a monotonic runtime or simulation
+epoch. Startup supplies the initial election delay and the core supplies
+subsequent timer delays and generations through ArmTimer.
 
 Follower client requests yield NotLeader. Elections and vote RPC handling are core
 responsibilities; they do not imply working append replication, client service, or
@@ -83,19 +82,89 @@ further effects. Local status() is an inspection API: exposing cluster_status ov
 the network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
-UnavailableStorage and UnavailableStateMachine. TCP transport and replication
-APIs also fail explicitly. The bounded request/response frame codec is implemented
-(see [transport.md](transport.md)). Logical log lookup is implemented in raft-core
-log.rs. Their owning PICs must replace the remaining stubs.
-The ordered StorageWorker executes persistence commands and validates IDs, but is
-not yet wired to actor effects. Only MemoryStorage currently implements Storage;
-there is no filesystem backend. A memory crash/recovery exercise is not evidence of
-durable disk restart, and a storage-worker pair test is not a running cluster.
-Four-process G2 is not complete. The runtime never treats returned effect order as
-proof of completion. A Persist effect's ID must equal its batch ID and be
-correlated with Persisted. The ordered
-storage worker implements execution and ID validation (see
-[storage-worker.md](storage-worker.md)); actor effect dispatch is not implemented yet.
+UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
+bounded request and response frames (see [transport.md](transport.md)).
+
+## Durable startup
+
+`raft_runtime::run` validates the configuration, creates a Tokio runtime and
+registers shutdown signals. On the storage worker, startup opens and exclusively
+locks `.raft.lock` in the data directory before it calls `FileStorage::recover`.
+Recovery checks the configured cluster and node identity and replays the WAL.
+After recovery succeeds, the runtime binds the configured listener and samples
+the initial election delay from the configured range. `serve_node_until` restores
+KV at the recovered snapshot boundary if a snapshot is available, constructs the
+core, and starts accepting requests. The current disk backend recovers WAL state.
+Disk snapshot recovery is part of the snapshot integration.
+
+Storage or bind errors exit startup with a nonzero status. The worker owns the
+lock alongside its backend, so cancellation cannot release the lock while the
+backend is still running. On Unix, SIGINT and SIGTERM resolve the actor's
+shutdown future. On Windows, Ctrl+C resolves that future.
+
+The `--check-config` command exits after validation, before runtime startup or
+directory and socket operations. See [configuration](../configs/README.md).
+
+## Actor and effect dispatch
+
+One actor owns the core and KV state. TCP handlers submit decoded requests
+through bounded ingress and await a reply on a oneshot channel. The actor assigns
+local tokens and inbound RPC IDs independently of the wire ID. The transport
+echoes the wire ID to the matching connection. Read-only administrative methods
+without a wire request key use an internal key with an empty client ID.
+
+Client cancellation or expiry releases the waiter and emits ClientExpired after
+admission. A timeout after enqueueing may have an unknown outcome. Expiry
+leaves any accepted proposal intact. The TCP adapter observes cancellation when
+the handler future is dropped or reaches its deadline. An early peer disconnect
+can remain undetected while the connection is waiting for a reply.
+
+The actor runs one schedule per timer kind and replaces that schedule on rearm.
+Outbound RPCs use the effective voter or staged learner address, with at most one
+active call per peer. Completions preserve the sent term and generation for the
+core to check. RPC deadlines include time spent queued in the actor.
+
+Persist effects use the ordered [storage worker](storage-worker.md). A full
+worker leaves the unsent batch in FIFO order while the actor receives completions.
+Durability-dependent effects must be issued by the core after the matching
+Persisted event. Storage failure is delivered to the core and terminates the actor.
+Ingress, waiters, deferred writes and outbound RPCs are bounded. Ingress overload
+reports Busy before admission. Exhausting the actor's deferred-effect capacity
+reports a runtime error.
+
+The actor handles Persist, SendRpc, ReplyRpc, ReplyClient, ArmTimer, EmitEvent
+and StopNode. Apply, read serving and snapshot effects fail explicitly until
+their handlers are available.
+
+### Runtime logs and shutdown
+
+The actor writes one JSON object per line to stderr. Each record has an
+`event` and `node_id`. The other fields depend on the event.
+
+| Events | Fields |
+| --- | --- |
+| `node_started`, core `EmitEvent` | `status` with term, role, leader hint, configurations, commit index and last applied. Startup reports `status_error` if the core status is unavailable. |
+| `node_stopping`, `node_stopped` | `error` (null on a clean exit). The stopping record also reports waiter, persist and outbound RPC counts. |
+| `rpc_received`, `rpc_started`, `rpc_completed` | Local `rpc_id`, `peer_id`, RPC kind for receive/start, sent term and timer generation for outbound calls. Completion reports any transport error. |
+| `timer_armed`, `timer_fired` | Timer kind and generation with the configured delay or elapsed logical time in milliseconds. |
+| `storage_submitted`, `storage_completed` | `effect_id`, with `during_shutdown` and any storage error on completion. |
+| `storage_shutdown_failed` | Error returned while draining or joining the worker. |
+
+Log records omit request bodies, KV values and snapshot bytes. An RPC start
+records task dispatch. An RPC completion with a null error records a decoded
+reply. Raft consensus decisions are reported separately by the core through
+`EmitEvent`. The actor writes logs synchronously and ignores log I/O errors.
+
+Call `serve_node_until` with a shutdown future that resolves when the owner
+requests a stop. On shutdown or a runtime error the actor drops the TCP
+listener, cancels connection tasks and outbound RPCs, and releases waiters.
+Clients whose connections close before a reply can have an unknown outcome.
+The actor drains and joins the worker for batches already accepted by storage.
+Deferred batches are discarded. Drained receipts are logged without producing
+new Raft effects. A storage error during the drain fails a requested shutdown.
+When the actor already failed, the original error is returned and any drain
+failure is also logged. An in-progress storage call must return before the
+worker can finish shutdown.
 
 Snapshot application data is a typed handoff schema containing sorted KV maps,
 last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
@@ -103,11 +172,6 @@ validation and serialized format before implementing persistence. The frame code
 validates wire version, payload bounds and UTF-8/JSON envelopes. Request identity
 and application admission validation remain separate from framing; decoding a
 request is not evidence that it can be proposed or applied.
-
-Runtime configuration loading and validation are implemented independently of
-the actor (see [configuration](../configs/README.md)). The server validates its
-configuration before startup; `--check-config` exits after that validation without
-opening sockets or modifying data. Actual runtime startup remains unavailable.
 
 ## Simulator use
 
