@@ -13,6 +13,12 @@ pub enum TimerKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RaftEvent {
+    /// Runtime-selected delay for the latest election reset request.
+    ElectionTimeoutSelected {
+        generation: TimerGeneration,
+        logical_time: LogicalTime,
+        delay: Millis,
+    },
     RpcReceived {
         rpc_id: RpcId,
         from: NodeId,
@@ -68,6 +74,10 @@ pub struct StructuredEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
+    /// Select a fresh randomized delay and return `ElectionTimeoutSelected`.
+    SelectElectionTimeout {
+        generation: TimerGeneration,
+    },
     Persist {
         effect_id: EffectId,
         batch: PersistBatch,

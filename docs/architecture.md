@@ -51,6 +51,12 @@ Core starts as follower with unknown leader, recovered term/vote and commit/appl
 at the snapshot boundary (zero without a snapshot). A retained durable suffix is
 not automatically committed. Effective membership comes from its latest config
 entry; committed membership initially comes from the snapshot or initial config.
+Election transitions use durable hard state: a candidate's self-vote and term must
+be persisted before vote requests that depend on them, and a granted vote is not
+replied to until its term/vote update is durable. Voting is limited to eligible
+voters and requires an up-to-date candidate log; each node grants at most one vote
+per term. Quorum counts distinct voters in the effective configuration. See
+[elections](elections.md) for semantics and the current handoff boundary.
 
 Live core state owns hard state and the logical `Log`, not the recovery bundle.
 Status derives effective membership from `Log::effective_configuration()` and
@@ -69,12 +75,11 @@ LogicalTime and Millis use milliseconds within a monotonic runtime or simulation
 epoch. Startup supplies the initial election delay and the core supplies
 subsequent timer delays and generations through ArmTimer.
 
-Current follower requests yield NotLeader. Stale/early election timers and follower
-heartbeat timers are ignored. Active election timers, RPCs and unsupported successful
-completion events yield StopNode. Storage failures also stop the node. A stopped
-core produces no further effects. There are no successful votes, appends, reads or
-writes. Local status() is an inspection API: exposing cluster_status over the
-network still requires the frozen leader authority barrier.
+Follower client requests yield NotLeader. Elections and vote RPC handling are core
+responsibilities; they do not imply working append replication, client service, or
+network execution. Storage failures stop the node, and a stopped core produces no
+further effects. Local status() is an inspection API: exposing cluster_status over
+the network still requires the frozen leader authority barrier.
 
 Storage and application traits have explicit unavailable defaults, implemented by
 UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges

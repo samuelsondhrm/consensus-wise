@@ -27,10 +27,17 @@ pub fn recovered() -> Result<RecoveredState, EmptyNodeId> {
 }
 
 pub fn core(recovered: RecoveredState) -> Result<RaftCore, Box<dyn std::error::Error>> {
+    core_for("n1", recovered)
+}
+
+pub fn core_for(
+    id: &str,
+    recovered: RecoveredState,
+) -> Result<RaftCore, Box<dyn std::error::Error>> {
     Ok(RaftCore::new(
         recovered,
         CoreConfig {
-            node_id: node("n1")?,
+            node_id: node(id)?,
             election_timer: ElectionTimer {
                 generation: TimerGeneration(4),
                 deadline: LogicalTime(900),

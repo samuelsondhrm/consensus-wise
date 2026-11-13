@@ -86,6 +86,35 @@ rejects unexpected offsets and oversize transfers.
 
 Integration impact: lands before G1 so all modules compile against the revised effects.
 
+### Election timeout input and durability continuations (11 November 2026)
+
+The initial `CoreConfig::election_timer` remains source-compatible. Each subsequent
+reset emits `Effect::SelectElectionTimeout { generation }`; runtime supplies
+`RaftEvent::ElectionTimeoutSelected { generation, logical_time, delay }`, and core
+emits `ArmTimer`. This makes fresh randomized choices explicit without clocks or
+randomness in core. A distinct campaign epoch correlates RPCs independently of
+timeout selection. Stale selections are ignored; invalid current selections stop
+the node. Runtime must arm the initial configured timer itself.
+
+This is an additive in-process API change for consensus/runtime consumers, not a
+wire or storage format change. Exhaustive event/effect dispatchers must handle the
+two new variants. The simulator supplies deterministic delay inputs; the ordered
+storage-worker pair tests exercise durable vote completion and failure semantics.
+
+Persistence effects execute in emission order; completion delivery may be reordered.
+Core waits for the acknowledged prefix, validates receipt identity/log end and
+suppresses actions from superseded terms/epochs. Leader establishment persists a
+current-term no-op before heartbeats but does not commit it or admit clients.
+Incoming appends remain rejected until replication owns log matching. See
+[elections](elections.md) and [checkpoint evidence](checkpoints/G2.md) for integration
+limits; disk recovery and four real processes are not yet verified.
+
+Leader contact is not filtered by the local effective voter set: an uncommitted
+removal may exclude a leader that remains legitimate until its removal commits,
+and a lagging node may not know a newer configuration. Campaigns and vote grants
+still require voter eligibility. This follows the non-Byzantine model; defending
+against spoofed/malicious Raft traffic is not an election-membership rule.
+
 ## Revision record template
 
 For an actual change, record date, reason, producer/consuming owners, affected

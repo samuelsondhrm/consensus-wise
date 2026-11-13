@@ -292,6 +292,103 @@ async fn rearming_replaces_old_generation_and_keeps_other_timer() -> TestResult 
     Ok(())
 }
 
+#[tokio::test]
+async fn election_timeout_selection_round_trips_and_arms_each_generation() -> TestResult {
+    let mut config = config()?;
+    config.timing.election_min_ms = 10;
+    config.timing.election_max_ms = 20;
+    let (storage, _) = memory(&config).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut generation = 40;
+    let mut actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientExpired { .. } => {
+            generation += 1;
+            vec![Effect::SelectElectionTimeout {
+                generation: TimerGeneration(generation),
+            }]
+        }
+        RaftEvent::ElectionTimeoutSelected {
+            generation, delay, ..
+        } => {
+            let _ = tx.send(event);
+            vec![Effect::ArmTimer {
+                kind: TimerKind::Election,
+                generation,
+                delay,
+            }]
+        }
+        _ => Vec::new(),
+    });
+
+    let mut previous_time = LogicalTime(0);
+    for generation in 41..=43 {
+        let before = Instant::now();
+        actor.step(RaftEvent::ClientExpired {
+            local_token: LocalToken(generation),
+        })?;
+        let after = Instant::now();
+        let RaftEvent::ElectionTimeoutSelected {
+            generation: selected_generation,
+            logical_time,
+            delay,
+        } = next(&mut events).await?
+        else {
+            return Err("election timeout selection missing".into());
+        };
+        assert_eq!(selected_generation, TimerGeneration(generation));
+        assert!(logical_time >= previous_time);
+        assert!((10..=20).contains(&delay.0));
+        previous_time = logical_time;
+        let timer = actor.election.ok_or("election timer was not armed")?;
+        assert_eq!(timer.generation, selected_generation);
+        assert!(timer.deadline >= before + Duration::from_millis(delay.0));
+        assert!(timer.deadline <= after + Duration::from_millis(delay.0));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn real_core_election_reset_selects_and_arms_a_fresh_timeout() -> TestResult {
+    let mut config = config()?;
+    config.timing.election_min_ms = 10;
+    config.timing.election_max_ms = 20;
+    let (storage, recovered) = memory(&config).await?;
+    let epoch = Instant::now();
+    let core = RaftCore::new(
+        recovered,
+        CoreConfig {
+            node_id: config.node_id.clone(),
+            election_timer: ElectionTimer {
+                generation: TimerGeneration(0),
+                deadline: LogicalTime(0),
+            },
+        },
+    )?;
+    let mut actor = Actor::new(config, core, KvStateMachine::default(), storage, epoch);
+
+    let candidate = NodeId::try_from("node-2".to_owned())?;
+    let before = Instant::now();
+    actor.step(RaftEvent::RpcReceived {
+        rpc_id: RpcId(1),
+        from: candidate.clone(),
+        message: RpcRequest::Vote(VoteRequest {
+            term: Term(0),
+            candidate_id: candidate,
+            last_log_index: LogIndex(0),
+            last_log_term: Term(0),
+        }),
+    })?;
+    let after = Instant::now();
+
+    let timer = actor
+        .election
+        .ok_or("core election reset did not arm timer")?;
+    assert_eq!(timer.generation, TimerGeneration(1));
+    assert!(timer.deadline >= before + Duration::from_millis(10));
+    assert!(timer.deadline <= after + Duration::from_millis(20));
+    Ok(())
+}
+
 struct GatedStorage {
     memory: MemoryStorage,
     started: mpsc::UnboundedSender<EffectId>,
