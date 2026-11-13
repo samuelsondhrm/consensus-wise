@@ -178,9 +178,9 @@ impl RaftCore {
                 }])
             }
             RaftEvent::ClientExpired { .. } => Ok(vec![]),
-            RaftEvent::Applied { .. }
-            | RaftEvent::SnapshotPrepared { .. }
-            | RaftEvent::SnapshotInstalled { .. } => {
+            RaftEvent::SnapshotPrepared { result, .. }
+            | RaftEvent::SnapshotInstalled { result, .. } => snapshot_completion(result),
+            RaftEvent::Applied { .. } => {
                 Err("unsupported application or snapshot completion".into())
             }
         }
@@ -629,6 +629,23 @@ impl RaftCore {
             }
         }
         Ok(vec![])
+    }
+}
+
+fn snapshot_completion(
+    result: Result<raft_types::SnapshotReceipt, raft_types::StorageError>,
+) -> Decisions {
+    // Snapshot execution is unavailable, so completions cannot advance any boundary.
+    match result {
+        Err(raft_types::StorageError::Io(error) | raft_types::StorageError::Corruption(error)) => {
+            Err(error)
+        }
+        Err(
+            raft_types::StorageError::Unsupported(_)
+            | raft_types::StorageError::InvalidBatch(_)
+            | raft_types::StorageError::Compacted(_),
+        )
+        | Ok(_) => Ok(vec![]),
     }
 }
 
