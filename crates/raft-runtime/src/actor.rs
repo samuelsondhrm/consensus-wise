@@ -613,8 +613,21 @@ impl<C: EventCore> Actor<C> {
     }
 
     fn step(&mut self, event: RaftEvent) -> Result<(), ActorError> {
-        for effect in self.core.step(event) {
+        let mut effects: Vec<_> = self.core.step(event).into_iter().rev().collect();
+        while let Some(effect) = effects.pop() {
             match effect {
+                Effect::SelectElectionTimeout { generation } => {
+                    let logical_time = self.logical_time(Instant::now());
+                    let delay = Millis(fastrand::u64(
+                        self.config.timing.election_min_ms..=self.config.timing.election_max_ms,
+                    ));
+                    let selected = self.core.step(RaftEvent::ElectionTimeoutSelected {
+                        generation,
+                        logical_time,
+                        delay,
+                    });
+                    effects.extend(selected.into_iter().rev());
+                }
                 Effect::Persist { effect_id, batch } => {
                     self.flush_storage()?;
                     if self.persists.len() >= self.config.limits.actor_channel_capacity {
