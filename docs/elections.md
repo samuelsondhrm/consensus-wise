@@ -42,7 +42,7 @@ remain conservative rejections: this increment does not implement log matching,
 replication progress, or no-op commitment. Snapshot requests are rejected without
 pretending installation occurred; higher terms still become durable.
 
-The heartbeat interval is currently fixed at 200 ms in core. The future actor must
+The heartbeat interval is currently fixed at 200 ms in core. The actor must
 connect configurable runtime heartbeat timing before supporting other intervals.
 
 Persistence effects must be executed in emission order. Acknowledgments may be
@@ -57,11 +57,12 @@ replication and apply support, before serving clients.
 
 ## Handoff and evidence limits
 
-The ordered `StorageWorker` is implemented and tested with `MemoryStorage`, but
-actor effect dispatch and `run` are unsupported. TCP transport is unsupported,
-`replication.rs` is unsupported, and no filesystem `Storage` backend exists. The
-workspace baseline of 132 passing tests is not evidence of a four-process cluster
-or disk durability.
+The runtime now has an actor, TCP transport, and filesystem WAL recovery. The
+actor handles timeout selection using the configured election range and feeds the
+selected delay, generation, and logical time back into core before arming the
+returned timer. These components still do not establish a complete replicated
+service: the core facade rejects AppendEntries, and actor apply/read/snapshot
+effects remain unsupported.
 
 Keep these evidence levels distinct:
 
@@ -77,8 +78,22 @@ Keep these evidence levels distinct:
    evidence exist. A simulated durable-memory restart is not a real disk restart.
 
 The timer-selection event/effect variants extend the in-process API only; wire
-RPCs and storage formats are unchanged. Runtime effect dispatch must implement
-this handshake before the server can use the election core.
+RPCs and storage formats are unchanged.
+
+## Snapshot rejection boundary
+
+Snapshot completion validation failures (`InvalidBatch`, `Compacted`, or
+`Unsupported`) do not stop core; storage `Io` and `Corruption` errors remain
+fail-stop. This policy does not relax ordinary WAL persistence failures.
+Untracked successful snapshot completions cannot change log, configuration,
+commit or applied boundaries.
+
+Snapshot transfer/install is not implemented yet. All incoming snapshot RPCs,
+including stale snapshots, are rejected with `accepted=false`, `installed=false`,
+and `next_offset=0`; no snapshot effect is emitted. A higher request term still
+must be persisted before replying. Correlated transfer staging, rejection replies
+for failed installs, and actual retry/install execution remain future integration
+work, not behavior supplied by ignoring a completion.
 
 ## Run the checks
 
@@ -86,6 +101,7 @@ this handshake before the server can use the election core.
 cargo test -p raft-core --test election --locked
 cargo test -p raft-core --test simulation --locked
 cargo test -p raft-runtime --test election --locked
+cargo test -p raft-core --test snapshot --locked
 scripts/check.sh
 ```
 

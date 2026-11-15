@@ -26,9 +26,10 @@ The intended system follows these specifications:
 | Deployment           | Docker Compose, with Portainer CE and Dozzle for local operations                                      |
 
 The current implementation provides shared contracts, persistence-gated election
-transitions, deterministic simulation, an ordered storage worker and an in-memory
-WAL backend. Replication, disk storage, client authority, live runtime/networking
-and deployment remain unavailable; this is not yet a running cluster.
+transitions, deterministic simulation, an ordered storage worker, memory/file WAL
+backends, and a TCP actor runtime. Core replication integration, client authority,
+snapshot execution and deployment remain incomplete; this is not yet a complete
+replicated service.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -64,9 +65,9 @@ cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --requ
 
 The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
-The current core replies with `not_leader` and stops at its first election
-timeout with `unsupported: election transitions`. Use the server process test
-to exercise startup and restart while election is under development.
+The actor supplies randomized election delays to core on startup and subsequent
+resets. Followers reply with `not_leader`; elected leaders return `unavailable`
+for client service until replication and authority integration is complete.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config

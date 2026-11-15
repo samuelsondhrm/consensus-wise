@@ -1,7 +1,8 @@
 # Architecture and implementation boundaries
 
-The core remains follower-only. The runtime actor connects the TCP adapter to
-core events and the storage worker.
+The core implements durability-gated elections. The runtime actor connects the
+TCP adapter to core events and the storage worker; replication and snapshot
+execution remain separate integration work.
 
 ## Dependency direction
 
@@ -32,7 +33,7 @@ or KV dependency. There is no Raft library dependency.
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
 | Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
 | Actor             | raft_runtime::actor::serve_node(listener, config, storage, recovered, election_delay) |
-| Server startup    | run(&Path), pending durable backend startup                               |
+| Server startup    | raft_runtime::run(&Path) with locked FileStorage recovery                 |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
 
 All shared IDs, log entries, commands, results, events/effects and status records
@@ -72,8 +73,10 @@ WAL record holding hard state, truncation and entries in a single WAL file, and
 publish_snapshot is the only compaction step.
 
 LogicalTime and Millis use milliseconds within a monotonic runtime or simulation
-epoch. Startup supplies the initial election delay and the core supplies
-subsequent timer delays and generations through ArmTimer.
+epoch. Startup supplies the initial election delay. Later, core requests a fresh
+delay through SelectElectionTimeout; the actor samples within the configured
+range and returns ElectionTimeoutSelected with the generation and logical time.
+Core then supplies the timer delay and generation through ArmTimer.
 
 Follower client requests yield NotLeader. Elections and vote RPC handling are core
 responsibilities; they do not imply working append replication, client service, or
@@ -132,8 +135,8 @@ Ingress, waiters, deferred writes and outbound RPCs are bounded. Ingress overloa
 reports Busy before admission. Exhausting the actor's deferred-effect capacity
 reports a runtime error.
 
-The actor handles Persist, SendRpc, ReplyRpc, ReplyClient, ArmTimer, EmitEvent
-and StopNode. Apply, read serving and snapshot effects fail explicitly until
+The actor handles SelectElectionTimeout, Persist, SendRpc, ReplyRpc, ReplyClient,
+ArmTimer, EmitEvent and StopNode. Apply, read serving and snapshot effects fail explicitly until
 their handlers are available.
 
 ### Runtime logs and shutdown
