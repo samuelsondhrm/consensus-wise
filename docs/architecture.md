@@ -26,6 +26,7 @@ or KV dependency. There is no Raft library dependency.
 | Storage           | Storage::{recover, persist, publish_snapshot, read_snapshot}              |
 | Memory storage    | MemoryStorage::{new, fail_next, crash, written, synced}                   |
 | Disk storage      | FileStorage::open(data_dir, cluster_id, node_id, initial_configuration)  |
+| Snapshot helpers  | snapshot_meta, verify_snapshot, sha256_hex (raft-storage)                 |
 | Replication       | follower_append, next_batch, Progress, advance_commit (raft-core)         |
 | Logical log       | raft-core log::Log (term_at, entries_from, truncate_from, append, ...)    |
 | Application       | StateMachine::{validate, apply, query, export_snapshot, restore_snapshot} |

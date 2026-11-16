@@ -1,10 +1,12 @@
 //! Ordered storage worker API, executed off the async runtime.
 mod file;
 mod memory;
+mod snapshot;
 pub mod wal;
 
 pub use file::{FileStorage, META_FORMAT_VERSION};
 pub use memory::{Fault, MemoryStorage};
+pub use snapshot::{SNAPSHOT_FORMAT_VERSION, sha256_hex, snapshot_meta, verify_snapshot};
 
 use raft_types::{
     PersistBatch, RecoveredState, SnapshotMeta, SnapshotReceipt, StorageError, StorageReceipt,
