@@ -1,8 +1,9 @@
 # Architecture and implementation boundaries
 
-The core implements durability-gated elections. The runtime actor connects the
-TCP adapter to core events and the storage worker; replication and snapshot
-execution remain separate integration work.
+The core implements durability-gated elections, log replication, commitment and
+committed-entry apply work (see `docs/storage.md`). The runtime actor connects the
+TCP adapter to core events, the storage worker and the KV state machine; read
+authority, membership changes and snapshot execution remain separate integration work.
 
 ## Dependency direction
 

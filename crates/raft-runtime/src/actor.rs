@@ -7,7 +7,7 @@ use crate::{
     config::{ConfigError, NodeConfig},
     storage_worker::{PersistSubmission, StorageWorker, SubmitError, WorkerError},
 };
-use kv_state_machine::{KvStateMachine, RestoreError, StateMachine};
+use kv_state_machine::{ApplyError, KvStateMachine, RestoreError, StateMachine};
 use raft_core::{CoreConfig, RaftCore, election::ElectionTimer, log::LogError};
 use raft_transport::{
     protocol::{Request, Response},
@@ -15,9 +15,9 @@ use raft_transport::{
     tcp::{ListenerOptions, serve},
 };
 use raft_types::{
-    ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken, LogicalTime, Millis,
-    NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest, StorageError, Term,
-    TimerGeneration, TimerKind, TransportError,
+    AppliedEntry, ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken,
+    LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest,
+    StorageError, Term, TimerGeneration, TimerKind, TransportError,
 };
 use serde_json::{Value, json};
 use std::{
@@ -41,6 +41,8 @@ pub enum ActorError {
     Core(#[from] LogError),
     #[error(transparent)]
     Restore(#[from] RestoreError),
+    #[error(transparent)]
+    Apply(#[from] ApplyError),
     #[error(transparent)]
     Worker(#[from] WorkerError),
     #[error(transparent)]
@@ -684,8 +686,22 @@ impl<C: EventCore> Actor<C> {
                     delay,
                 } => self.arm_timer(kind, generation, delay, Instant::now())?,
                 Effect::StopNode { reason } => return Err(ActorError::Stopped(reason)),
-                Effect::ApplyCommitted { .. } => {
-                    return Err(ActorError::UnsupportedEffect("ApplyCommitted"));
+                Effect::ApplyCommitted { entries } => {
+                    let mut results = Vec::with_capacity(entries.len());
+                    for entry in &entries {
+                        let result = self.kv.apply(entry.index, &entry.payload)?;
+                        results.push(AppliedEntry {
+                            index: entry.index,
+                            result,
+                        });
+                    }
+                    if let Some(last) = entries.last() {
+                        let applied = self.core.step(RaftEvent::Applied {
+                            through_index: last.index,
+                            results,
+                        });
+                        effects.extend(applied.into_iter().rev());
+                    }
                 }
                 Effect::ServeRead { .. } => return Err(ActorError::UnsupportedEffect("ServeRead")),
                 Effect::CreateSnapshot { .. } => {

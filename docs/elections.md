@@ -51,9 +51,9 @@ prefix is complete and checks receipt identity and durable log end. A completion
 can describe a valid old durable write without permitting its obsolete reply or
 campaign to resume.
 
-These semantics do not authorize client reads or writes. A leader still needs the
-current-term commitment and read-authority barrier in the frozen contract, plus
-replication and apply support, before serving clients.
+These semantics alone do not authorize client service. Writes and transactions are
+admitted once the leader's no-op is durable and answered after commitment and apply;
+standalone reads still need the read-authority barrier in the frozen contract.
 
 ## Handoff and evidence limits
 

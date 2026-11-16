@@ -1,14 +1,16 @@
 use raft_storage::{MemoryStorage, Storage};
 use raft_types::{
-    Effect, EffectId, LogPayload, LogicalTime, Millis, NodeId, PersistBatch, RaftEvent, Role,
-    RpcId, RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind, VoteResponse,
+    AppliedEntry, ApplyResult, ClientResponse, ClientResult, Effect, EffectId, LocalToken,
+    LogEntry, LogPayload, LogicalTime, Millis, NodeId, OperationResult, PersistBatch, RaftEvent,
+    Role, RpcId, RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind, TransportError,
+    VoteResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::{Delivery, Simulator};
 use crate::support::{core, core_for, node, recovered};
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Debug)]
 struct ReturnRoute {
@@ -20,21 +22,25 @@ struct ReturnRoute {
 
 /// Routes actual core RPCs; only transport loss, timeouts and ACK delays are scripted.
 #[derive(Debug)]
-struct ElectionCluster {
-    sim: Simulator,
+pub(crate) struct ElectionCluster {
+    pub(crate) sim: Simulator,
     storage: BTreeMap<NodeId, MemoryStorage>,
     returns: BTreeMap<(NodeId, RpcId), ReturnRoute>,
     pending: BTreeMap<(NodeId, EffectId), PersistBatch>,
     acknowledged_votes: BTreeSet<(NodeId, Term, NodeId)>,
     acknowledged_noops: BTreeSet<(NodeId, Term)>,
     delivered_votes: BTreeSet<(NodeId, Term, NodeId)>,
-    leaders: BTreeMap<Term, NodeId>,
+    pub(crate) leaders: BTreeMap<Term, NodeId>,
     next_wire_id: u64,
     split: bool,
+    /// Entries each live state machine applied, in order; reset on restart.
+    pub(crate) applied: BTreeMap<NodeId, Vec<LogEntry>>,
+    pub(crate) replies: Vec<(NodeId, LocalToken, ClientResponse)>,
+    pub(crate) isolated: BTreeSet<NodeId>,
 }
 
 impl ElectionCluster {
-    fn new(split: bool) -> TestResult<Self> {
+    pub(crate) fn new(split: bool) -> TestResult<Self> {
         let mut cluster = Self {
             sim: Simulator::default(),
             storage: BTreeMap::new(),
@@ -46,6 +52,9 @@ impl ElectionCluster {
             leaders: BTreeMap::new(),
             next_wire_id: 1,
             split,
+            applied: BTreeMap::new(),
+            replies: Vec::new(),
+            isolated: BTreeSet::new(),
         };
         for (id, deadline) in [
             ("n1", 900),
@@ -73,14 +82,14 @@ impl ElectionCluster {
         Ok(cluster)
     }
 
-    fn check(&self, condition: bool, message: &str) -> TestResult {
+    pub(crate) fn check(&self, condition: bool, message: &str) -> TestResult {
         if !condition {
             return Err(format!("{message}\ntrace: {:#?}", self.sim.trace).into());
         }
         Ok(())
     }
 
-    fn schedule(&mut self, node_id: NodeId, at: u64, event: RaftEvent) -> TestResult {
+    pub(crate) fn schedule(&mut self, node_id: NodeId, at: u64, event: RaftEvent) -> TestResult {
         self.sim.schedule(Delivery {
             at: LogicalTime(at),
             node_id,
@@ -90,21 +99,49 @@ impl ElectionCluster {
     }
 
     fn connected(&self, from: &NodeId, to: &NodeId) -> bool {
-        !self.split || matches!(from.as_ref(), "n1" | "n3") == matches!(to.as_ref(), "n1" | "n3")
+        !self.isolated.contains(from)
+            && !self.isolated.contains(to)
+            && (!self.split
+                || matches!(from.as_ref(), "n1" | "n3") == matches!(to.as_ref(), "n1" | "n3"))
     }
 
-    fn status(&self, id: &str) -> TestResult<raft_types::CoreStatus> {
+    /// Crash a node, discard unsynced writes and its in-flight routes, then
+    /// restart it from durable storage with a fresh state machine.
+    pub(crate) fn restart(&mut self, id: &str, election_at: u64) -> TestResult {
+        let id = node(id)?;
+        self.sim.remove_node(&id);
+        self.returns
+            .retain(|(owner, _), route| *owner != id && route.caller != id);
+        self.pending.retain(|(owner, _), _| *owner != id);
+        self.applied.remove(&id);
+        let storage = self.storage.get_mut(&id).ok_or("storage missing")?;
+        storage.crash();
+        let recovered = storage.recover()?;
+        self.sim
+            .add_node(id.clone(), core_for(id.as_ref(), recovered)?);
+        self.schedule(
+            id,
+            election_at,
+            RaftEvent::TimerFired {
+                kind: TimerKind::Election,
+                generation: TimerGeneration(4),
+                logical_time: LogicalTime(election_at),
+            },
+        )
+    }
+
+    pub(crate) fn status(&self, id: &str) -> TestResult<raft_types::CoreStatus> {
         Ok(self.sim.node(&node(id)?).ok_or("node missing")?.status()?)
     }
 
-    fn durable_leader(&self, id: &str, term: u64) -> TestResult<bool> {
+    pub(crate) fn durable_leader(&self, id: &str, term: u64) -> TestResult<bool> {
         let status = self.status(id)?;
         Ok(status.role == Role::Leader
             && status.term == Term(term)
             && self.acknowledged_noops.contains(&(node(id)?, Term(term))))
     }
 
-    fn run_until(&mut self, done: impl Fn(&Self) -> TestResult<bool>) -> TestResult {
+    pub(crate) fn run_until(&mut self, done: impl Fn(&Self) -> TestResult<bool>) -> TestResult {
         for _ in 0..2000 {
             if done(self)? {
                 return Ok(());
@@ -192,6 +229,11 @@ impl ElectionCluster {
                 Effect::ReplyRpc { rpc_id, response } => {
                     self.reply_rpc(&owner, rpc_id, response)?;
                 }
+                Effect::ApplyCommitted { entries } => self.apply(&owner, entries, now)?,
+                Effect::ReplyClient {
+                    local_token,
+                    response,
+                } => self.replies.push((owner.clone(), local_token, response)),
                 Effect::StopNode { reason } => {
                     return Err(format!("node {owner:?} stopped: {reason}").into());
                 }
@@ -199,6 +241,38 @@ impl ElectionCluster {
             }
         }
         self.check_leaders()
+    }
+
+    /// Records applied entries in order and reports placeholder results back.
+    fn apply(&mut self, owner: &NodeId, entries: Vec<LogEntry>, now: u64) -> TestResult {
+        let mut results = Vec::new();
+        for entry in entries {
+            let applied = self.applied.entry(owner.clone()).or_default();
+            let expected = applied.last().map_or(1, |e| e.index.0 + 1);
+            if entry.index.0 != expected {
+                return Err(format!("{owner:?} applied {:?} out of order", entry.index).into());
+            }
+            results.push(AppliedEntry {
+                index: entry.index,
+                result: match entry.payload {
+                    LogPayload::Client { .. } => {
+                        ApplyResult::Client(ClientResult::Single(OperationResult::Ok {}))
+                    }
+                    _ => ApplyResult::Noop,
+                },
+            });
+            applied.push(entry);
+        }
+        let through_index = results.last().ok_or("empty apply")?.index;
+        self.schedule(
+            owner.clone(),
+            now + 1,
+            RaftEvent::Applied {
+                through_index,
+                results,
+            },
+        )?;
+        Ok(())
     }
 
     fn record_delivery(&mut self, owner: &NodeId, event: RaftEvent) -> TestResult {
@@ -280,7 +354,7 @@ impl ElectionCluster {
             RpcRequest::Snapshot(_) => return Err("unexpected snapshot request".into()),
         }
         if self.sim.node(&peer).is_none() || !self.connected(owner, &peer) {
-            return Ok(());
+            return self.time_out(peer, route);
         }
         // Receiver-local IDs avoid collisions between senders' independent counters.
         let incoming = RpcId(self.next_wire_id);
@@ -294,6 +368,21 @@ impl ElectionCluster {
                 rpc_id: incoming,
                 from,
                 message,
+            },
+        )
+    }
+
+    /// A lost request or reply completes like the real transport: an RPC timeout.
+    fn time_out(&mut self, peer: NodeId, route: ReturnRoute) -> TestResult {
+        self.schedule(
+            route.caller,
+            self.sim.now().0 + 750,
+            RaftEvent::RpcCompleted {
+                rpc_id: route.rpc_id,
+                peer,
+                sent_term: route.term,
+                generation: route.generation,
+                result: Err(TransportError::Timeout),
             },
         )
     }
@@ -312,8 +401,11 @@ impl ElectionCluster {
                 "vote granted before persistence ACK",
             )?;
         }
-        if self.sim.node(&route.caller).is_none() || !self.connected(owner, &route.caller) {
+        if self.sim.node(&route.caller).is_none() {
             return Ok(());
+        }
+        if !self.connected(owner, &route.caller) {
+            return self.time_out(owner.clone(), route);
         }
         self.schedule(
             route.caller,
