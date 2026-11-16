@@ -153,6 +153,30 @@ Pure functions; term handling and effect plumbing stay in the core facade.
   quorum (via `membership::has_quorum`) whose entry is from the current term. The
   leader belongs in `matches` only at its durable log end.
 
+### Core wiring (`RaftCore::step`)
+
+- Follower: an accepted `AppendEntries` runs `follower_append`; a non-empty write is
+  applied to the in-memory log and persisted as one batch (hard state, truncation,
+  entries). The reply and the adopted `commit_to` wait in the pending table until that
+  batch and every earlier one are acknowledged.
+- Leader: winning builds one `Progress` per peer starting before the no-op, so the
+  first append carries it. Heartbeats and new proposals send `next_batch` (512 KiB
+  cap); at most 4 appends per peer are in flight, and heartbeats send even with
+  replies outstanding. Replies feed `record_response`; a rejection or newly
+  available entries trigger the next send to that peer.
+- Commit: recomputed after each advancing reply and after each local receipt, with
+  the leader counted at `durable_end`. Every commit increase emits one
+  `ApplyCommitted` with the entries after the last requested index, once.
+- Clients: once the no-op is durable, writes and transactions become one `Client`
+  entry and a waiter keyed by index + term. `Applied` answers it with the result, or
+  `unavailable`/`unknown` when another term's entry won that index. Standalone reads,
+  `request_log`, `cluster_status` and membership still return `unavailable` until the
+  read-authority path lands. `ClientExpired` drops the waiter, never the entry.
+- Runtime: `ApplyCommitted` applies each entry to the KV state machine in order and
+  returns one `Applied`; an apply error stops the node.
+- Not yet: snapshot catch-up for peers behind the boundary (they receive nothing),
+  in-flight duplicate sharing, and read authority.
+
 ## Proposed handoffs (need sign-off)
 
 **PIC4, worker completion.** One dedicated OS thread owns the `Storage` value and

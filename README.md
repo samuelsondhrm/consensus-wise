@@ -66,8 +66,9 @@ cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --requ
 The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
-resets. Followers reply with `not_leader`; elected leaders return `unavailable`
-for client service until replication and authority integration is complete.
+resets. Followers reply with `not_leader`. Leaders replicate and apply writes and
+transactions; standalone reads and admin requests return `unavailable` until read
+authority is integrated.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config
