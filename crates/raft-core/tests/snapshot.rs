@@ -18,17 +18,17 @@ fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
     )?)
 }
 
-fn core_with_snapshot() -> Result<RaftCore, Box<dyn std::error::Error>> {
+fn core_with_snapshot(index: u64) -> Result<RaftCore, Box<dyn std::error::Error>> {
     let mut recovered = core_recovered()?;
     recovered.hard_state.current_term = raft_types::Term(2);
     recovered.snapshot = Some(raft_types::RecoveredSnapshot {
         meta: SnapshotMeta {
-            last_included_index: LogIndex(5),
+            last_included_index: LogIndex(index),
             last_included_term: raft_types::Term(2),
             ..metadata()?
         },
         state_machine: raft_types::StateMachineSnapshot {
-            last_applied: LogIndex(5),
+            last_applied: LogIndex(index),
             ..Default::default()
         },
     });
@@ -42,6 +42,27 @@ fn core_with_snapshot() -> Result<RaftCore, Box<dyn std::error::Error>> {
             },
         },
     )?)
+}
+
+#[test]
+fn applied_at_max_after_snapshot_boundary_fails_stopped_without_overflow()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut core = core_with_snapshot(u64::MAX - 1)?;
+    let event = || RaftEvent::Applied {
+        through_index: LogIndex(u64::MAX),
+        results: vec![raft_types::AppliedEntry {
+            index: LogIndex(u64::MAX),
+            result: raft_types::ApplyResult::Noop,
+        }],
+    };
+
+    assert!(
+        core.step(event())
+            .iter()
+            .any(|effect| matches!(effect, Effect::StopNode { .. }))
+    );
+    assert_eq!(core.step(event()), Vec::<Effect>::new());
+    Ok(())
 }
 
 fn core_recovered() -> Result<RecoveredState, Box<dyn std::error::Error>> {
@@ -214,7 +235,7 @@ fn snapshot_io_and_corruption_errors_fail_stop() -> Result<(), Box<dyn std::erro
 #[test]
 fn unsolicited_snapshot_completions_cannot_change_consensus_state()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut core = core_with_snapshot()?;
+    let mut core = core_with_snapshot(5)?;
     let before = core.status()?;
     for prepared in [true, false] {
         let effects = core.step(completion(
@@ -233,7 +254,7 @@ fn unsolicited_snapshot_completions_cannot_change_consensus_state()
 #[test]
 fn stale_or_unimplemented_snapshot_rpc_is_rejected_without_install_effects()
 -> Result<(), Box<dyn std::error::Error>> {
-    let mut core = core_with_snapshot()?;
+    let mut core = core_with_snapshot(5)?;
     for included in [4, 5] {
         let config = core.status()?.effective_configuration;
         let effects = core.step(RaftEvent::RpcReceived {

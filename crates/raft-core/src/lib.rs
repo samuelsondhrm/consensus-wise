@@ -274,10 +274,17 @@ impl RaftCore {
 
     fn applied(&mut self, through: LogIndex, results: Vec<AppliedEntry>) -> Decisions {
         let expected_end = self.state.apply_batches.front().copied();
-        let contiguous = results
-            .iter()
-            .zip(self.state.last_applied.0.saturating_add(1)..)
-            .all(|(r, index)| r.index.0 == index);
+        let mut expected_index = self.state.last_applied.0.checked_add(1);
+        let contiguous = results.iter().all(|result| {
+            let Some(index) = expected_index else {
+                return false;
+            };
+            if result.index.0 != index {
+                return false;
+            }
+            expected_index = index.checked_add(1);
+            true
+        });
         if !contiguous
             || results.last().map(|r| r.index) != Some(through)
             || expected_end != Some(through)
