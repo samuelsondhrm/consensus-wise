@@ -1,8 +1,8 @@
 use raft_types::{
-    CoreStatus, EffectId, HardState, LocalToken, LogIndex, LogicalTime, NodeId, RecoveredState,
-    Role, RpcId, RpcResponse, Term, TimerGeneration,
+    CoreStatus, EffectId, HardState, LocalToken, LogIndex, LogPayload, LogicalTime, NodeId,
+    RecoveredState, RequestKey, Role, RpcId, RpcResponse, Term, TimerGeneration,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::{
     election::ElectionTimer,
@@ -42,6 +42,10 @@ pub(crate) struct State {
     pub apply_requested: LogIndex,
     /// Proposals awaiting apply, keyed by log index; index + term identify the entry.
     pub clients: BTreeMap<LogIndex, ClientWaiter>,
+    /// Request identities retained by the recovered snapshot state machine.
+    pub snapshot_requests: BTreeMap<RequestKey, LogPayload>,
+    /// End indexes of committed batches awaiting ordered apply acknowledgements.
+    pub apply_batches: VecDeque<LogIndex>,
 }
 
 #[derive(Debug)]
@@ -89,6 +93,14 @@ pub(crate) struct SentRpc {
 impl State {
     pub fn new(recovered: RecoveredState, timer: ElectionTimer) -> Result<Self, LogError> {
         let log = Log::new(&recovered)?;
+        let snapshot_requests = recovered.snapshot.map_or_else(BTreeMap::new, |snapshot| {
+            snapshot
+                .state_machine
+                .dedup
+                .into_iter()
+                .map(|record| (record.key, record.payload))
+                .collect()
+        });
         let boundary = log.boundary();
         let durable_end = log.last_index();
         Ok(Self {
@@ -113,6 +125,8 @@ impl State {
             progress: BTreeMap::new(),
             apply_requested: boundary,
             clients: BTreeMap::new(),
+            snapshot_requests,
+            apply_batches: VecDeque::new(),
         })
     }
 

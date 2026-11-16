@@ -172,7 +172,7 @@ impl RaftCore {
                 key,
                 request,
                 ..
-            } => self.client_received(local_token, key, request),
+            } => self.client_received(local_token, &key, request),
             RaftEvent::ClientExpired { local_token } => {
                 self.state.clients.retain(|_, w| w.token != local_token);
                 Ok(vec![])
@@ -189,7 +189,7 @@ impl RaftCore {
     fn client_received(
         &mut self,
         local_token: LocalToken,
-        key: RequestKey,
+        key: &RequestKey,
         request: ClientRequest,
     ) -> Decisions {
         if self.state.role != Role::Leader {
@@ -215,10 +215,44 @@ impl RaftCore {
                 }]);
             }
         };
+        let payload = raft_types::LogPayload::Client {
+            key: key.clone(),
+            command,
+        };
+        let snapshot_conflict = self
+            .state
+            .snapshot_requests
+            .get(key)
+            .is_some_and(|existing| existing != &payload);
+        let log_conflict = self
+            .state
+            .log
+            .entries()
+            .iter()
+            .any(|entry| match &entry.payload {
+                raft_types::LogPayload::Client {
+                    key: existing_key, ..
+                }
+                | raft_types::LogPayload::ConfigChange {
+                    key: existing_key, ..
+                } => existing_key == key && entry.payload != payload,
+                raft_types::LogPayload::Noop => false,
+            });
+        if snapshot_conflict || log_conflict {
+            return Ok(vec![Effect::ReplyClient {
+                local_token,
+                response: ClientResponse::Error(ClientError {
+                    code: ErrorCode::RequestConflict,
+                    message: "request key was already used with a different payload".into(),
+                    retryable: false,
+                    outcome: Outcome::NotSubmitted,
+                }),
+            }]);
+        }
         let entry = raft_types::LogEntry {
             index: self.next_log_index()?,
             term: self.state.hard.current_term,
-            payload: raft_types::LogPayload::Client { key, command },
+            payload,
         };
         self.state
             .log
@@ -239,16 +273,18 @@ impl RaftCore {
     }
 
     fn applied(&mut self, through: LogIndex, results: Vec<AppliedEntry>) -> Decisions {
+        let expected_end = self.state.apply_batches.front().copied();
         let contiguous = results
             .iter()
             .zip(self.state.last_applied.0.saturating_add(1)..)
             .all(|(r, index)| r.index.0 == index);
         if !contiguous
             || results.last().map(|r| r.index) != Some(through)
-            || through > self.state.apply_requested
+            || expected_end != Some(through)
         {
             return Err("applied results do not match the requested committed entries".into());
         }
+        self.state.apply_batches.pop_front();
         self.state.last_applied = through;
         let mut effects = vec![];
         for AppliedEntry { index, result } in results {
@@ -307,6 +343,7 @@ impl RaftCore {
             return Ok(vec![]);
         };
         self.state.apply_requested = last.index;
+        self.state.apply_batches.push_back(last.index);
         Ok(vec![Effect::ApplyCommitted { entries }])
     }
 
@@ -347,7 +384,7 @@ impl RaftCore {
         let batch =
             match replication::next_batch(&self.state.log, progress.next_index, MAX_APPEND_BYTES) {
                 Ok(batch) => batch,
-                // shortcut: a peer behind the snapshot boundary gets nothing, add snapshot catch-up in S4.
+                // shortcut: compacted peers wait for snapshot transfer support before core compaction is enabled.
                 Err(LogError::Compacted(_)) => return Ok(vec![]),
                 Err(error) => return Err(error.to_string()),
             };

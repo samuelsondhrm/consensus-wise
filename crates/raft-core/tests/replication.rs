@@ -38,6 +38,408 @@ fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
     )?)
 }
 
+fn core_with_log(
+    log: Vec<LogEntry>,
+    snapshot: Option<raft_types::RecoveredSnapshot>,
+) -> Result<RaftCore, Box<dyn std::error::Error>> {
+    let mut core = core()?;
+    let recovered = RecoveredState {
+        hard_state: HardState::default(),
+        snapshot,
+        log,
+        initial_configuration: core.status()?.effective_configuration,
+    };
+    core = RaftCore::new(
+        recovered,
+        CoreConfig {
+            node_id: node("n1")?,
+            election_timer: ElectionTimer {
+                generation: TimerGeneration(1),
+                deadline: LogicalTime(10),
+            },
+        },
+    )?;
+    Ok(core)
+}
+
+fn make_ready_leader(
+    core: &mut RaftCore,
+    previous_end: u64,
+) -> Result<Vec<Effect>, Box<dyn std::error::Error>> {
+    let campaign = core.step(RaftEvent::TimerFired {
+        kind: TimerKind::Election,
+        generation: TimerGeneration(1),
+        logical_time: LogicalTime(10),
+    });
+    let votes = core.step(persisted(&campaign, previous_end)?);
+    let (rpc_id, generation) = votes
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                peer,
+                generation,
+                message: RpcRequest::Vote(_),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+        .ok_or("no vote request")?;
+    let elected = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Vote(VoteResponse {
+            term: Term(1),
+            vote_granted: true,
+        })),
+    });
+    let noop = core.step(persisted(&elected, previous_end + 1)?);
+    let (rpc_id, generation) = noop
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                peer,
+                generation,
+                message: RpcRequest::Append(_),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+        .ok_or("no noop append")?;
+    Ok(core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(previous_end + 1),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: None,
+        })),
+    }))
+}
+
+fn client_entry(index: u64, key: RequestKey, command: ClientCommand) -> LogEntry {
+    LogEntry {
+        index: LogIndex(index),
+        term: Term(1),
+        payload: LogPayload::Client { key, command },
+    }
+}
+
+fn set_command(value: &str) -> ClientCommand {
+    ClientCommand::Single(Operation::Set {
+        key: "k".into(),
+        value: value.into(),
+    })
+}
+
+fn submit(core: &mut RaftCore, token: u64, key: RequestKey, command: ClientCommand) -> Vec<Effect> {
+    core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(token),
+        key,
+        request: ClientRequest::Execute(command),
+        deadline: LogicalTime(10_000),
+    })
+}
+
+fn conflict_response(effects: &[Effect], token: u64) -> bool {
+    effects.iter().any(|effect| matches!(effect,
+        Effect::ReplyClient { local_token: LocalToken(t), response: raft_types::ClientResponse::Error(error) }
+            if *t == token && error.code == raft_types::ErrorCode::RequestConflict
+                && error.outcome == raft_types::Outcome::NotSubmitted && !error.retryable))
+}
+
+fn applied_through(through: u64) -> Vec<raft_types::AppliedEntry> {
+    (1..=through)
+        .map(|index| raft_types::AppliedEntry {
+            index: LogIndex(index),
+            result: raft_types::ApplyResult::Noop,
+        })
+        .collect()
+}
+
+fn commit_client_entry(core: &mut RaftCore, index: u64) -> TestResult {
+    let proposal = submit(
+        core,
+        index,
+        RequestKey {
+            client_id: "batch-test".into(),
+            request_id: index.to_string(),
+        },
+        set_command("v"),
+    );
+    let (rpc_id, generation) = proposal
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                peer,
+                generation,
+                message: RpcRequest::Append(_),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+        .ok_or("no client append")?;
+    let _ = core.step(persisted(&proposal, index)?);
+    let _ = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(index),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: None,
+        })),
+    });
+    Ok(())
+}
+
+#[test]
+fn partial_apply_ack_for_requested_batch_fails_stop() -> TestResult {
+    let mut core = core_with_log(vec![noop(1, 1), noop(2, 1)], None)?;
+    let committed = make_ready_leader(&mut core, 2)?;
+    assert!(committed.iter().any(|effect| matches!(effect,
+        Effect::ApplyCommitted { entries } if entries.first().map(|entry| entry.index) == Some(LogIndex(1))
+            && entries.last().map(|entry| entry.index) == Some(LogIndex(3)))));
+
+    let effects = core.step(RaftEvent::Applied {
+        through_index: LogIndex(2),
+        results: applied_through(2),
+    });
+    assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+    assert!(!effects.iter().any(|effect| matches!(
+        effect,
+        Effect::ReplyClient {
+            response: raft_types::ClientResponse::Success(_),
+            ..
+        }
+    )));
+    Ok(())
+}
+
+#[test]
+fn apply_acknowledges_fifo_batches_even_when_later_batch_is_pending() -> TestResult {
+    let mut core = core_with_log(vec![noop(1, 1), noop(2, 1)], None)?;
+    let first = make_ready_leader(&mut core, 2)?;
+    assert!(
+        first
+            .iter()
+            .any(|effect| matches!(effect, Effect::ApplyCommitted { entries }
+        if entries.first().map(|entry| entry.index) == Some(LogIndex(1))
+            && entries.last().map(|entry| entry.index) == Some(LogIndex(3))))
+    );
+    commit_client_entry(&mut core, 4)?;
+
+    let first_ack = core.step(RaftEvent::Applied {
+        through_index: LogIndex(3),
+        results: applied_through(3),
+    });
+    assert!(
+        !first_ack
+            .iter()
+            .any(|effect| matches!(effect, Effect::StopNode { .. }))
+    );
+    assert_eq!(core.status()?.last_applied, LogIndex(3));
+
+    let second_ack = core.step(RaftEvent::Applied {
+        through_index: LogIndex(4),
+        results: vec![raft_types::AppliedEntry {
+            index: LogIndex(4),
+            result: raft_types::ApplyResult::Client(raft_types::ClientResult::Single(
+                raft_types::OperationResult::Ok {},
+            )),
+        }],
+    });
+    assert!(
+        !second_ack
+            .iter()
+            .any(|effect| matches!(effect, Effect::StopNode { .. }))
+    );
+    assert_eq!(core.status()?.last_applied, LogIndex(4));
+    Ok(())
+}
+
+#[test]
+fn apply_ack_for_later_batch_before_earliest_batch_fails_stop() -> TestResult {
+    let mut core = core_with_log(vec![noop(1, 1), noop(2, 1)], None)?;
+    let _ = make_ready_leader(&mut core, 2)?;
+    commit_client_entry(&mut core, 4)?;
+
+    let effects = core.step(RaftEvent::Applied {
+        through_index: LogIndex(4),
+        results: applied_through(4),
+    });
+    assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+    Ok(())
+}
+
+#[test]
+fn leader_rejects_conflicting_request_identity_before_appending() -> TestResult {
+    let key = RequestKey {
+        client_id: "c".into(),
+        request_id: "same".into(),
+    };
+    let entry = client_entry(1, key.clone(), set_command("first"));
+    let mut core = core_with_log(vec![entry], None)?;
+    let _ = make_ready_leader(&mut core, 1)?;
+    let _ = core.step(RaftEvent::Applied {
+        through_index: LogIndex(2),
+        results: vec![
+            raft_types::AppliedEntry {
+                index: LogIndex(1),
+                result: raft_types::ApplyResult::Client(raft_types::ClientResult::Single(
+                    raft_types::OperationResult::Ok {},
+                )),
+            },
+            raft_types::AppliedEntry {
+                index: LogIndex(2),
+                result: raft_types::ApplyResult::Noop,
+            },
+        ],
+    });
+    assert_eq!(core.status()?.last_applied, LogIndex(2));
+
+    let rejected = submit(&mut core, 1, key.clone(), set_command("different"));
+    assert!(conflict_response(&rejected, 1));
+    assert!(
+        !rejected
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { .. } | Effect::SendRpc { .. }))
+    );
+
+    let in_flight_key = RequestKey {
+        client_id: "c".into(),
+        request_id: "pending".into(),
+    };
+    let pending = submit(&mut core, 4, in_flight_key.clone(), set_command("pending"));
+    assert!(
+        pending
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { batch, .. }
+            if batch.entries.iter().any(|entry| entry.index == LogIndex(3))))
+    );
+    let rejected = submit(&mut core, 5, in_flight_key, set_command("conflicting"));
+    assert!(conflict_response(&rejected, 5));
+    assert!(!rejected.iter().any(|effect| matches!(
+        effect,
+        Effect::Persist { .. } | Effect::SendRpc { .. } | Effect::StopNode { .. }
+    )));
+
+    let duplicate = submit(&mut core, 2, key, set_command("first"));
+    assert!(
+        duplicate
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { batch, .. }
+        if batch.entries.iter().any(|entry| entry.index == LogIndex(4))))
+    );
+    let distinct = submit(
+        &mut core,
+        3,
+        RequestKey {
+            client_id: "other".into(),
+            request_id: "same".into(),
+        },
+        set_command("different"),
+    );
+    assert!(
+        distinct
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { batch, .. }
+                if batch.entries.iter().any(|entry| entry.index == LogIndex(5))))
+    );
+    assert!(
+        !distinct
+            .iter()
+            .any(|effect| matches!(effect, Effect::StopNode { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn leader_rejects_conflict_with_compacted_snapshot_identity() -> TestResult {
+    let key = RequestKey {
+        client_id: "c".into(),
+        request_id: "snap".into(),
+    };
+    let config = core()?.status()?.effective_configuration;
+    let snapshot = raft_types::RecoveredSnapshot {
+        meta: raft_types::SnapshotMeta {
+            format_version: 1,
+            snapshot_id: "s".into(),
+            last_included_index: LogIndex(5),
+            last_included_term: Term(1),
+            committed_configuration: config,
+            byte_len: 0,
+            sha256: String::new(),
+        },
+        state_machine: raft_types::StateMachineSnapshot {
+            last_applied: LogIndex(5),
+            dedup: vec![raft_types::DedupRecord {
+                key: key.clone(),
+                payload: LogPayload::Client {
+                    key: key.clone(),
+                    command: set_command("original"),
+                },
+                result: raft_types::ApplyResult::Client(raft_types::ClientResult::Single(
+                    raft_types::OperationResult::Ok {},
+                )),
+            }],
+            ..Default::default()
+        },
+    };
+    let mut core = core_with_log(vec![], Some(snapshot))?;
+    let _ = make_ready_leader(&mut core, 5)?;
+    let rejected = submit(&mut core, 1, key, set_command("different"));
+    assert!(conflict_response(&rejected, 1));
+    assert!(!rejected.iter().any(|effect| matches!(
+        effect,
+        Effect::Persist { .. } | Effect::SendRpc { .. } | Effect::StopNode { .. }
+    )));
+    Ok(())
+}
+
+#[test]
+fn leader_rejects_client_key_used_by_configuration_change() -> TestResult {
+    let key = RequestKey {
+        client_id: "admin".into(),
+        request_id: "shared".into(),
+    };
+    let mut configuration = core()?.status()?.effective_configuration;
+    configuration.index = LogIndex(1);
+    let removed = node("n3")?;
+    configuration.voters.remove(&removed);
+    let entry = LogEntry {
+        index: LogIndex(1),
+        term: Term(1),
+        payload: LogPayload::ConfigChange {
+            key: key.clone(),
+            change: raft_types::ConfigurationChange::Remove { node_id: removed },
+            resulting_configuration: configuration,
+        },
+    };
+    let mut core = core_with_log(vec![entry], None)?;
+    let _ = make_ready_leader(&mut core, 1)?;
+    let rejected = submit(&mut core, 1, key, set_command("client"));
+    assert!(conflict_response(&rejected, 1));
+    assert!(!rejected.iter().any(|effect| matches!(
+        effect,
+        Effect::Persist { .. } | Effect::SendRpc { .. } | Effect::StopNode { .. }
+    )));
+    Ok(())
+}
+
 fn persisted(effects: &[Effect], end: u64) -> Result<RaftEvent, &'static str> {
     effects
         .iter()

@@ -24,6 +24,8 @@ pub enum ValidationError {
 pub enum ApplyError {
     #[error("expected log index {expected:?}, got {got:?}")]
     OutOfOrder { expected: LogIndex, got: LogIndex },
+    #[error("request key {0:?} was committed with a different payload")]
+    RequestConflict(RequestKey),
     #[error(transparent)]
     Unsupported(#[from] Unsupported),
 }
@@ -175,7 +177,27 @@ impl StateMachine for KvStateMachine {
                 got: index,
             });
         }
-        // shortcut: retries are not deduplicated yet, add the request-result cache before wiring apply to the log.
+        let request_key = match payload {
+            LogPayload::Client {
+                key,
+                command:
+                    ClientCommand::Transaction(_)
+                    | ClientCommand::Single(
+                        Operation::Set { .. } | Operation::Append { .. } | Operation::Del { .. },
+                    ),
+            }
+            | LogPayload::ConfigChange { key, .. } => Some(key),
+            LogPayload::Client { .. } | LogPayload::Noop => None,
+        };
+        if let Some(key) = request_key
+            && let Some(record) = self.dedup.get(key)
+        {
+            if record.payload != *payload {
+                return Err(ApplyError::RequestConflict(key.clone()));
+            }
+            self.last_applied = index;
+            return Ok(record.result.clone());
+        }
         let result = match payload {
             LogPayload::Noop => ApplyResult::Noop,
             LogPayload::Client {
@@ -198,6 +220,16 @@ impl StateMachine for KvStateMachine {
             } => ApplyResult::Configuration(resulting_configuration.clone()),
         };
         self.last_applied = index;
+        if let Some(key) = request_key {
+            self.dedup.insert(
+                key.clone(),
+                DedupRecord {
+                    key: key.clone(),
+                    payload: payload.clone(),
+                    result: result.clone(),
+                },
+            );
+        }
         Ok(result)
     }
 
@@ -256,12 +288,14 @@ impl StateMachine for KvStateMachine {
 mod tests {
     use super::*;
     use raft_types::{Configuration, ConfigurationChange, EmptyNodeId, NodeId, RequestKey};
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn client(command: ClientCommand) -> LogPayload {
+        static NEXT_REQUEST_ID: AtomicUsize = AtomicUsize::new(1);
         LogPayload::Client {
             key: RequestKey {
                 client_id: "test".into(),
-                request_id: "1".into(),
+                request_id: NEXT_REQUEST_ID.fetch_add(1, Ordering::Relaxed).to_string(),
             },
             command,
         }
@@ -635,5 +669,168 @@ mod tests {
             kv.restore_snapshot(StateMachineSnapshot::default()),
             Err(RestoreError::Unsupported(_))
         ));
+    }
+
+    fn keyed_client(client_id: &str, request_id: &str, command: ClientCommand) -> LogPayload {
+        let key = RequestKey {
+            client_id: client_id.into(),
+            request_id: request_id.into(),
+        };
+        LogPayload::Client { key, command }
+    }
+
+    #[test]
+    fn retries_return_cached_results_without_reexecution() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let mut kv = KvStateMachine::default();
+        let append_entry =
+            keyed_client("client", "append", ClientCommand::Single(append("k", "x")));
+        let first = kv.apply(LogIndex(1), &append_entry)?;
+        assert_eq!(kv.apply(LogIndex(2), &append_entry), Ok(first));
+        assert_eq!(kv.query(&get("k")), Ok(value("x")));
+
+        kv.apply(
+            LogIndex(3),
+            &keyed_client("client", "set", ClientCommand::Single(set("k", "before"))),
+        )?;
+        let deletion = keyed_client("client", "del", ClientCommand::Single(del("k")));
+        let first_delete = kv.apply(LogIndex(4), &deletion)?;
+        kv.apply(
+            LogIndex(5),
+            &keyed_client(
+                "client",
+                "set-again",
+                ClientCommand::Single(set("k", "after")),
+            ),
+        )?;
+        assert_eq!(kv.apply(LogIndex(6), &deletion), Ok(first_delete));
+        assert_eq!(kv.query(&get("k")), Ok(value("after")));
+
+        let txn = keyed_client(
+            "client",
+            "txn",
+            ClientCommand::Transaction(vec![append("k", "!"), get("k"), del("k")]),
+        );
+        let first_txn = kv.apply(LogIndex(7), &txn)?;
+        kv.apply(
+            LogIndex(8),
+            &keyed_client(
+                "client",
+                "restore",
+                ClientCommand::Single(set("k", "later")),
+            ),
+        )?;
+        assert_eq!(kv.apply(LogIndex(9), &txn), Ok(first_txn));
+        assert_eq!(kv.query(&get("k")), Ok(value("later")));
+        Ok(())
+    }
+
+    #[test]
+    fn config_retries_deduplicate_and_request_ids_are_client_scoped()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut kv = KvStateMachine::default();
+        let config = Configuration {
+            index: LogIndex(1),
+            voters: BTreeMap::new(),
+        };
+        let change = LogPayload::ConfigChange {
+            key: RequestKey {
+                client_id: "admin".into(),
+                request_id: "same".into(),
+            },
+            change: ConfigurationChange::Remove {
+                node_id: NodeId::try_from("n1".to_owned())?,
+            },
+            resulting_configuration: config,
+        };
+        let result = kv.apply(LogIndex(1), &change)?;
+        assert_eq!(kv.apply(LogIndex(2), &change), Ok(result));
+        let a = keyed_client("a", "1", ClientCommand::Single(append("k", "a")));
+        let b = keyed_client("b", "1", ClientCommand::Single(append("k", "b")));
+        kv.apply(LogIndex(3), &a)?;
+        kv.apply(LogIndex(4), &b)?;
+        assert_eq!(kv.query(&get("k")), Ok(value("ab")));
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_payload_is_fail_stop_without_advancing_or_mutating() -> Result<(), ApplyError> {
+        let mut kv = KvStateMachine::default();
+        let original = keyed_client("c", "1", ClientCommand::Single(append("k", "x")));
+        kv.apply(LogIndex(1), &original)?;
+        let conflict = keyed_client("c", "1", ClientCommand::Single(append("k", "y")));
+        assert_eq!(
+            kv.apply(LogIndex(2), &conflict),
+            Err(ApplyError::RequestConflict(RequestKey {
+                client_id: "c".into(),
+                request_id: "1".into()
+            }))
+        );
+        assert_eq!(kv.last_applied, LogIndex(1));
+        assert_eq!(kv.query(&get("k")), Ok(value("x")));
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_restore_preserves_retry_cache_and_uncached_reads_remain_fresh()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut source = KvStateMachine::default();
+        source.apply(
+            LogIndex(1),
+            &keyed_client("c", "write", ClientCommand::Single(append("k", "x"))),
+        )?;
+        let snapshot = source.export_snapshot()?;
+        let mut restored = KvStateMachine::default();
+        restored.restore_snapshot(snapshot)?;
+        let retry = keyed_client("c", "write", ClientCommand::Single(append("k", "x")));
+        let cached = source
+            .dedup
+            .values()
+            .next()
+            .ok_or("missing dedup entry")?
+            .result
+            .clone();
+        assert_eq!(restored.apply(LogIndex(2), &retry), Ok(cached));
+        assert_eq!(restored.query(&get("k")), Ok(value("x")));
+
+        let read = keyed_client("c", "read", ClientCommand::Single(get("k")));
+        assert_eq!(
+            restored.apply(LogIndex(3), &read),
+            Ok(ApplyResult::Client(ClientResult::Single(value("x"))))
+        );
+        restored.apply(
+            LogIndex(4),
+            &keyed_client("c", "change", ClientCommand::Single(set("k", "new"))),
+        )?;
+        assert_eq!(
+            restored.apply(LogIndex(5), &read),
+            Ok(ApplyResult::Client(ClientResult::Single(value("new"))))
+        );
+        assert!(!restored.dedup.contains_key(&RequestKey {
+            client_id: "c".into(),
+            request_id: "read".into()
+        }));
+
+        let read_transaction =
+            keyed_client("c", "read-txn", ClientCommand::Transaction(vec![get("k")]));
+        let first_transaction = restored.apply(LogIndex(6), &read_transaction)?;
+        restored.apply(
+            LogIndex(7),
+            &keyed_client(
+                "c",
+                "change-again",
+                ClientCommand::Single(set("k", "newer")),
+            ),
+        )?;
+        assert_eq!(
+            restored.apply(LogIndex(8), &read_transaction),
+            Ok(first_transaction)
+        );
+        assert_eq!(restored.query(&get("k")), Ok(value("newer")));
+        assert!(restored.dedup.contains_key(&RequestKey {
+            client_id: "c".into(),
+            request_id: "read-txn".into()
+        }));
+        Ok(())
     }
 }
