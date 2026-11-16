@@ -77,6 +77,11 @@ pub fn verify_snapshot(
             state.last_applied.0, meta.last_included_index.0
         ));
     }
+    if meta.last_included_index.0.checked_add(1).is_none() {
+        return invalid(format!(
+            "snapshot {id} boundary cannot be followed by a log index"
+        ));
+    }
     if meta.committed_configuration.index > meta.last_included_index {
         return invalid(format!("snapshot {id} configuration is past its boundary"));
     }

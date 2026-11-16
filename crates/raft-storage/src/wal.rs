@@ -168,10 +168,13 @@ impl WalState {
     /// # Errors
     /// Fails when the record cannot be encoded.
     pub fn base_record(&self) -> Result<Vec<u8>, StorageError> {
+        let truncate_from = self.base.0.checked_add(1).ok_or_else(|| {
+            StorageError::Corruption("WAL base cannot be followed by a log index".into())
+        })?;
         encode_record(&PersistBatch {
             effect_id: EffectId(0),
             hard_state: Some(self.hard_state.clone()),
-            truncate_from: Some(LogIndex(self.base.0 + 1)),
+            truncate_from: Some(LogIndex(truncate_from)),
             entries: self.log.clone(),
         })
     }
@@ -194,7 +197,11 @@ impl WalState {
                 return Err(invalid("vote changed within a term"));
             }
         }
-        let next_index = self.last_index().0 + 1;
+        let next_index = self
+            .last_index()
+            .0
+            .checked_add(1)
+            .ok_or_else(|| invalid("log index space is exhausted"))?;
         let start = match batch.truncate_from {
             Some(from) if from <= self.base || from.0 > next_index => {
                 return Err(invalid(&format!(
@@ -206,7 +213,11 @@ impl WalState {
             Some(from) => from.0,
             None => next_index,
         };
-        for (expected, entry) in (start..).zip(&batch.entries) {
+        for (offset, entry) in batch.entries.iter().enumerate() {
+            let expected = u64::try_from(offset)
+                .ok()
+                .and_then(|offset| start.checked_add(offset))
+                .ok_or_else(|| invalid("log index space is exhausted"))?;
             if entry.index.0 != expected {
                 return Err(invalid(&format!(
                     "entry {} is not contiguous, expected {expected}",
@@ -387,6 +398,33 @@ mod tests {
             WalState::replay(&batches),
             Err(StorageError::Corruption(_))
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn base_record_rejects_unrepresentable_boundary_and_accepts_max_predecessor() -> TestResult {
+        let max = WalState {
+            base: LogIndex(u64::MAX),
+            ..WalState::default()
+        };
+        assert!(matches!(
+            max.base_record(),
+            Err(StorageError::Corruption(_))
+        ));
+
+        let predecessor = WalState {
+            base: LogIndex(u64::MAX - 1),
+            ..WalState::default()
+        };
+        let decoded = decode_records(&predecessor.base_record()?)?;
+        assert_eq!(
+            decoded
+                .batches
+                .first()
+                .ok_or("base record is missing")?
+                .truncate_from,
+            Some(LogIndex(u64::MAX))
+        );
         Ok(())
     }
 }

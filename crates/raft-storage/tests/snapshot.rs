@@ -189,6 +189,50 @@ fn stale_snapshot_is_rejected(storage: &mut impl Storage) -> TestResult {
     Ok(())
 }
 
+fn max_boundary_is_rejected_without_poisoning_storage(storage: &mut impl Storage) -> TestResult {
+    seed(storage)?;
+    let (current_meta, current_bytes) = snapshot(3, 1)?;
+    storage.publish_snapshot(&current_meta, &current_bytes)?;
+    let before = storage.recover()?;
+
+    let (max_meta, max_bytes) = snapshot(u64::MAX, 1)?;
+    assert!(matches!(
+        storage.publish_snapshot(&max_meta, &max_bytes),
+        Err(StorageError::InvalidBatch(_))
+    ));
+
+    let after = storage.recover()?;
+    assert_eq!(boundary(&after), boundary(&before));
+    assert_eq!(indexes(&after), indexes(&before));
+    assert_eq!(after.hard_state, before.hard_state);
+    assert_eq!(after.snapshot, before.snapshot);
+    storage.persist(&batch(3, None, noops(6, 6, 1)))?;
+    assert_eq!(indexes(&storage.recover()?), [(4, 1), (5, 1), (6, 1)]);
+    Ok(())
+}
+
+fn max_predecessor_boundary_remains_valid(storage: &mut impl Storage) -> TestResult {
+    storage.recover()?;
+    let (meta, bytes) = snapshot(u64::MAX - 1, 1)?;
+    assert_eq!(
+        storage.publish_snapshot(&meta, &bytes)?.durable_log_end,
+        LogIndex(u64::MAX - 1)
+    );
+    storage.persist(&batch(
+        u64::MAX,
+        None,
+        vec![LogEntry {
+            index: LogIndex(u64::MAX),
+            term: Term(1),
+            payload: LogPayload::Noop,
+        }],
+    ))?;
+    let recovered = storage.recover()?;
+    assert_eq!(boundary(&recovered), Some((u64::MAX - 1, 1)));
+    assert_eq!(indexes(&recovered), [(u64::MAX, 1)]);
+    Ok(())
+}
+
 fn later_snapshot_supersedes_earlier(storage: &mut impl Storage) -> TestResult {
     seed(storage)?;
     for index in [2, 4] {
@@ -267,9 +311,57 @@ both_backends!(
     mismatched_boundary_discards_suffix,
     snapshot_past_log_end_moves_boundary,
     stale_snapshot_is_rejected,
+    max_boundary_is_rejected_without_poisoning_storage,
+    max_predecessor_boundary_remains_valid,
     later_snapshot_supersedes_earlier,
     chunks_reassemble_published_bytes,
 );
+
+#[test]
+fn file_rejects_max_boundary_before_publication_mutates_files() -> TestResult {
+    let dir = TempDir::new();
+    let mut storage = file_storage(&dir)?;
+    seed(&mut storage)?;
+    let (current_meta, current_bytes) = snapshot(3, 1)?;
+    storage.publish_snapshot(&current_meta, &current_bytes)?;
+    let paths = [
+        dir.path("wal.log"),
+        dir.path("snapshots/current.json"),
+        dir.path("snapshots/3-1.snap"),
+    ];
+    let before = paths.iter().map(fs::read).collect::<Result<Vec<_>, _>>()?;
+
+    let (max_meta, max_bytes) = snapshot(u64::MAX, 1)?;
+    assert!(matches!(
+        storage.publish_snapshot(&max_meta, &max_bytes),
+        Err(StorageError::InvalidBatch(_))
+    ));
+    let after = paths.iter().map(fs::read).collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(after, before);
+    storage.persist(&batch(3, None, noops(6, 6, 1)))?;
+    assert_eq!(indexes(&storage.recover()?), [(4, 1), (5, 1), (6, 1)]);
+    Ok(())
+}
+
+#[test]
+fn file_recovery_reports_max_boundary_snapshot_as_corruption() -> TestResult {
+    let dir = TempDir::new();
+    file_storage(&dir)?.recover()?;
+    let (meta, bytes) = snapshot(u64::MAX, 1)?;
+    fs::write(
+        dir.path("snapshots/current.json"),
+        serde_json::to_vec(&meta)?,
+    )?;
+    fs::write(
+        dir.path(&format!("snapshots/{}.snap", meta.snapshot_id)),
+        bytes,
+    )?;
+    assert!(matches!(
+        file_storage(&dir)?.recover(),
+        Err(StorageError::Corruption(_))
+    ));
+    Ok(())
+}
 
 #[test]
 fn sha256_matches_known_vector() {
