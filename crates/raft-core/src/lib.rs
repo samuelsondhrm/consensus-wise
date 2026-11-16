@@ -1,6 +1,6 @@
-//! Pure elections and durable leader establishment; replication and authority admission
-//! remain unavailable. Incoming `AppendEntries` are conservatively rejected, including
-//! empty heartbeats; valid leader contact still resets the election timeout.
+//! Pure elections, log replication, commitment and committed-entry apply work.
+//! Leaders propose client writes and transactions once their no-op is durable;
+//! standalone reads and admin requests still wait for the read-authority path.
 pub mod election;
 pub mod log;
 pub mod membership;
@@ -12,11 +12,19 @@ pub use state::CoreConfig;
 
 use log::LogError;
 use raft_types::{
-    AppendResponse, ClientError, ClientResponse, EffectId, ErrorCode, HardState,
-    InstallSnapshotResponse, LogIndex, LogicalTime, Millis, Outcome, PersistBatch, Role, RpcId,
-    RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind, VoteResponse,
+    AppendResponse, AppliedEntry, ApplyResult, ClientCommand, ClientError, ClientRequest,
+    ClientResponse, ClientSuccess, EffectId, ErrorCode, HardState, InstallSnapshotResponse,
+    LocalToken, LogIndex, LogicalTime, Millis, NodeId, Operation, Outcome, PersistBatch,
+    RequestKey, Role, RpcId, RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind,
+    VoteResponse,
 };
-use state::{Continuation, Pending, RpcKind, SentRpc, State};
+use replication::{AppendOutcome, Progress};
+use state::{ClientWaiter, Continuation, Pending, RpcKind, SentRpc, State};
+
+/// Contract cap on estimated serialized entry bytes per `AppendEntries`.
+const MAX_APPEND_BYTES: usize = 512 * 1024;
+/// Bounds per-peer append correlations; heartbeats resume once replies or timeouts free a slot.
+const MAX_APPENDS_IN_FLIGHT: usize = 4;
 
 type Decisions = Result<Vec<Effect>, String>;
 
@@ -159,31 +167,236 @@ impl RaftCore {
                 }
                 self.persisted(effect_id, &receipt)
             }
-            RaftEvent::ClientReceived { local_token, .. } => {
-                let response = if self.state.role == Role::Leader {
-                    ClientResponse::Error(ClientError {
-                        code: ErrorCode::Unavailable,
-                        message: "replication and leader authority are unavailable".into(),
-                        retryable: true,
-                        outcome: Outcome::NotSubmitted,
-                    })
-                } else {
-                    ClientResponse::NotLeader(
-                        self.state.status().map_err(|e| e.to_string())?.leader_hint,
-                    )
-                };
-                Ok(vec![Effect::ReplyClient {
-                    local_token,
-                    response,
-                }])
+            RaftEvent::ClientReceived {
+                local_token,
+                key,
+                request,
+                ..
+            } => self.client_received(local_token, key, request),
+            RaftEvent::ClientExpired { local_token } => {
+                self.state.clients.retain(|_, w| w.token != local_token);
+                Ok(vec![])
             }
-            RaftEvent::ClientExpired { .. } => Ok(vec![]),
             RaftEvent::SnapshotPrepared { result, .. }
             | RaftEvent::SnapshotInstalled { result, .. } => snapshot_completion(result),
-            RaftEvent::Applied { .. } => {
-                Err("unsupported application or snapshot completion".into())
-            }
+            RaftEvent::Applied {
+                through_index,
+                results,
+            } => self.applied(through_index, results),
         }
+    }
+
+    fn client_received(
+        &mut self,
+        local_token: LocalToken,
+        key: RequestKey,
+        request: ClientRequest,
+    ) -> Decisions {
+        if self.state.role != Role::Leader {
+            let hint = self.state.status().map_err(|e| e.to_string())?.leader_hint;
+            return Ok(vec![Effect::ReplyClient {
+                local_token,
+                response: ClientResponse::NotLeader(hint),
+            }]);
+        }
+        let command = match request {
+            ClientRequest::Execute(command) if self.state.leader_ready && !is_read(&command) => {
+                command
+            }
+            _ => {
+                return Ok(vec![Effect::ReplyClient {
+                    local_token,
+                    response: ClientResponse::Error(ClientError {
+                        code: ErrorCode::Unavailable,
+                        message: "leader authority for this request is unavailable".into(),
+                        retryable: true,
+                        outcome: Outcome::NotSubmitted,
+                    }),
+                }]);
+            }
+        };
+        let entry = raft_types::LogEntry {
+            index: self.next_log_index()?,
+            term: self.state.hard.current_term,
+            payload: raft_types::LogPayload::Client { key, command },
+        };
+        self.state
+            .log
+            .append(std::slice::from_ref(&entry))
+            .map_err(|e| e.to_string())?;
+        self.state.clients.insert(
+            entry.index,
+            ClientWaiter {
+                token: local_token,
+                term: entry.term,
+            },
+        );
+        let mut effects = vec![self.persist(Continuation::None, None, vec![entry])?];
+        for peer in self.peers() {
+            effects.extend(self.replicate(&peer, false)?);
+        }
+        Ok(effects)
+    }
+
+    fn applied(&mut self, through: LogIndex, results: Vec<AppliedEntry>) -> Decisions {
+        let contiguous = results
+            .iter()
+            .zip(self.state.last_applied.0.saturating_add(1)..)
+            .all(|(r, index)| r.index.0 == index);
+        if !contiguous
+            || results.last().map(|r| r.index) != Some(through)
+            || through > self.state.apply_requested
+        {
+            return Err("applied results do not match the requested committed entries".into());
+        }
+        self.state.last_applied = through;
+        let mut effects = vec![];
+        for AppliedEntry { index, result } in results {
+            let Some(waiter) = self.state.clients.remove(&index) else {
+                continue;
+            };
+            let ours = self.state.log.term_at(index).map_err(|e| e.to_string())? == waiter.term;
+            let response = match result {
+                ApplyResult::Client(result) if ours => {
+                    ClientResponse::Success(ClientSuccess::Execution(result))
+                }
+                // Another leader's entry won this index; the proposal may sit elsewhere.
+                _ => ClientResponse::Error(ClientError {
+                    code: ErrorCode::Unavailable,
+                    message: "leadership changed before the request committed".into(),
+                    retryable: true,
+                    outcome: Outcome::Unknown,
+                }),
+            };
+            effects.push(Effect::ReplyClient {
+                local_token: waiter.token,
+                response,
+            });
+        }
+        Ok(effects)
+    }
+
+    fn next_log_index(&self) -> Result<LogIndex, String> {
+        // Log::append also computes the following index; reserve that sentinel.
+        self.state
+            .log
+            .last_index()
+            .0
+            .checked_add(1)
+            .filter(|n| *n < u64::MAX)
+            .map(LogIndex)
+            .ok_or_else(|| "log index overflow".into())
+    }
+
+    /// Raise the commit index and hand every newly committed entry to apply, once.
+    fn commit_to(&mut self, index: LogIndex) -> Decisions {
+        if index <= self.state.commit_index {
+            return Ok(vec![]);
+        }
+        self.state.commit_index = index;
+        let entries: Vec<_> = self
+            .state
+            .log
+            .entries_from(LogIndex(self.state.apply_requested.0 + 1))
+            .map_err(|e| e.to_string())?
+            .iter()
+            .take_while(|e| e.index <= index)
+            .cloned()
+            .collect();
+        let Some(last) = entries.last() else {
+            return Ok(vec![]);
+        };
+        self.state.apply_requested = last.index;
+        Ok(vec![Effect::ApplyCommitted { entries }])
+    }
+
+    fn leader_commit(&mut self) -> Decisions {
+        let mut matches: std::collections::BTreeMap<NodeId, LogIndex> = self
+            .state
+            .progress
+            .iter()
+            .map(|(id, p)| (id.clone(), p.match_index))
+            .collect();
+        // The leader counts only its durable replica.
+        matches.insert(self.config.node_id.clone(), self.state.durable_end);
+        let commit = replication::advance_commit(
+            &self.state.log,
+            self.state.log.effective_configuration(),
+            self.state.hard.current_term,
+            self.state.commit_index,
+            &matches,
+        );
+        self.commit_to(commit)
+    }
+
+    /// `force` sends even with replies outstanding (heartbeats); otherwise only
+    /// an idle peer with entries to receive gets a new request.
+    fn replicate(&mut self, peer: &NodeId, force: bool) -> Decisions {
+        let last = self.state.log.last_index();
+        let progress = self
+            .state
+            .progress
+            .entry(peer.clone())
+            .or_insert_with(|| Progress::new(last));
+        let in_flight = progress.in_flight();
+        if in_flight >= MAX_APPENDS_IN_FLIGHT
+            || (!force && (in_flight > 0 || progress.next_index > last))
+        {
+            return Ok(vec![]);
+        }
+        let batch =
+            match replication::next_batch(&self.state.log, progress.next_index, MAX_APPEND_BYTES) {
+                Ok(batch) => batch,
+                // shortcut: a peer behind the snapshot boundary gets nothing, add snapshot catch-up in S4.
+                Err(LogError::Compacted(_)) => return Ok(vec![]),
+                Err(error) => return Err(error.to_string()),
+            };
+        let message = RpcRequest::Append(raft_types::AppendRequest {
+            term: self.state.hard.current_term,
+            leader_id: self.config.node_id.clone(),
+            prev_log_index: batch.prev_log_index,
+            prev_log_term: batch.prev_log_term,
+            entries: batch.entries,
+            leader_commit: self.state.commit_index,
+            read_context: None,
+        });
+        let effect = self.send(peer.clone(), RpcKind::Append, message)?;
+        if let Effect::SendRpc {
+            rpc_id,
+            message: RpcRequest::Append(request),
+            ..
+        } = &effect
+            && let Some(progress) = self.state.progress.get_mut(peer)
+        {
+            progress.record_sent(*rpc_id, request);
+        }
+        Ok(vec![effect])
+    }
+
+    fn append_completed(
+        &mut self,
+        rpc_id: RpcId,
+        peer: &NodeId,
+        result: &Result<RpcResponse, raft_types::TransportError>,
+    ) -> Decisions {
+        let term = self.state.hard.current_term;
+        let Some(progress) = self.state.progress.get_mut(peer) else {
+            return Ok(vec![]);
+        };
+        let Ok(RpcResponse::Append(response)) = result else {
+            // Transport failure: the next heartbeat retries.
+            progress.record_failed(rpc_id);
+            return Ok(vec![]);
+        };
+        let outcome = progress.record_response(rpc_id, response, term, &self.state.log);
+        let mut effects = match outcome {
+            AppendOutcome::Matched { advanced: true } => self.leader_commit()?,
+            _ => vec![],
+        };
+        if outcome != AppendOutcome::Stale {
+            effects.extend(self.replicate(peer, false)?);
+        }
+        Ok(effects)
     }
 
     fn id(&mut self) -> Result<u64, String> {
@@ -233,9 +446,11 @@ impl RaftCore {
         Ok(true)
     }
 
+    /// Callers apply the write to the in-memory log first; `end` is its new last index.
     fn persist(
         &mut self,
         action: Continuation,
+        truncate_from: Option<LogIndex>,
         entries: Vec<raft_types::LogEntry>,
     ) -> Result<Effect, String> {
         let id = EffectId(self.id()?);
@@ -254,7 +469,7 @@ impl RaftCore {
             batch: PersistBatch {
                 effect_id: id,
                 hard_state: Some(self.state.hard.clone()),
-                truncate_from: None,
+                truncate_from,
                 entries,
             },
         })
@@ -286,7 +501,10 @@ impl RaftCore {
         };
         self.state.role = Role::Candidate;
         self.state.leader = None;
-        Ok(vec![self.persist(Continuation::Campaign, vec![])?, timer])
+        Ok(vec![
+            self.persist(Continuation::Campaign, None, vec![])?,
+            timer,
+        ])
     }
 
     fn persisted(&mut self, id: EffectId, receipt: &raft_types::StorageReceipt) -> Decisions {
@@ -327,8 +545,13 @@ impl RaftCore {
                         effects.extend(self.request_votes()?);
                     }
                 }
-                Continuation::Reply { rpc_id, response } => {
+                Continuation::Reply {
+                    rpc_id,
+                    response,
+                    commit,
+                } => {
                     effects.push(Effect::ReplyRpc { rpc_id, response });
+                    effects.extend(self.commit_to(commit)?);
                 }
                 Continuation::LeaderNoop if self.state.role == Role::Leader => {
                     self.state.leader_ready = true;
@@ -336,6 +559,9 @@ impl RaftCore {
                 }
                 _ => {}
             }
+        }
+        if self.state.role == Role::Leader {
+            effects.extend(self.leader_commit()?);
         }
         Ok(effects)
     }
@@ -346,10 +572,12 @@ impl RaftCore {
         kind: RpcKind,
         message: RpcRequest,
     ) -> Result<Effect, String> {
-        // One outstanding RPC of each kind per peer bounds retained correlations.
-        self.state
-            .rpcs
-            .retain(|_, r| r.peer != peer || r.kind != kind);
+        // One outstanding vote per peer; appends are bounded by MAX_APPENDS_IN_FLIGHT.
+        if kind == RpcKind::Vote {
+            self.state
+                .rpcs
+                .retain(|_, r| r.peer != peer || r.kind != kind);
+        }
         let rpc_id = RpcId(self.id()?);
         let term = self.state.hard.current_term;
         let generation = self.state.epoch;
@@ -401,17 +629,16 @@ impl RaftCore {
         self.state.leader = Some(self.config.node_id.clone());
         self.state.election_armed = false;
         self.state.selecting_timeout = false;
-        // Log::append also computes the following index; reserve that sentinel.
-        let next = self
-            .state
-            .log
-            .last_index()
-            .0
-            .checked_add(1)
-            .filter(|n| *n < u64::MAX)
-            .ok_or("log index overflow")?;
+        let index = self.next_log_index()?;
+        // Start each peer just before the no-op so the first append carries it.
+        let last = self.state.log.last_index();
+        self.state.progress = self
+            .peers()
+            .into_iter()
+            .map(|peer| (peer, Progress::new(last)))
+            .collect();
         let entry = raft_types::LogEntry {
-            index: LogIndex(next),
+            index,
             term: self.state.hard.current_term,
             payload: raft_types::LogPayload::Noop,
         };
@@ -419,28 +646,17 @@ impl RaftCore {
             .log
             .append(std::slice::from_ref(&entry))
             .map_err(|e| e.to_string())?;
-        Ok(vec![self.persist(Continuation::LeaderNoop, vec![entry])?])
+        Ok(vec![self.persist(
+            Continuation::LeaderNoop,
+            None,
+            vec![entry],
+        )?])
     }
 
     fn heartbeat(&mut self) -> Decisions {
         let mut effects = vec![];
-        let prev_log_index = self.state.durable_end;
-        let prev_log_term = self
-            .state
-            .log
-            .term_at(prev_log_index)
-            .map_err(|e| e.to_string())?;
         for peer in self.peers() {
-            let message = RpcRequest::Append(raft_types::AppendRequest {
-                term: self.state.hard.current_term,
-                leader_id: self.config.node_id.clone(),
-                prev_log_index,
-                prev_log_term,
-                entries: vec![],
-                leader_commit: self.state.commit_index,
-                read_context: None,
-            });
-            effects.push(self.send(peer, RpcKind::Append, message)?);
+            effects.extend(self.replicate(&peer, true)?);
         }
         self.state
             .logical_time
@@ -461,14 +677,27 @@ impl RaftCore {
         Ok(effects)
     }
 
-    fn reply(&mut self, rpc_id: RpcId, response: RpcResponse, changed: bool) -> Decisions {
+    fn reply(
+        &mut self,
+        rpc_id: RpcId,
+        response: RpcResponse,
+        changed: bool,
+        commit: LogIndex,
+    ) -> Decisions {
         if changed || !self.state.pending.is_empty() {
             Ok(vec![self.persist(
-                Continuation::Reply { rpc_id, response },
+                Continuation::Reply {
+                    rpc_id,
+                    response,
+                    commit,
+                },
+                None,
                 vec![],
             )?])
         } else {
-            Ok(vec![Effect::ReplyRpc { rpc_id, response }])
+            let mut effects = vec![Effect::ReplyRpc { rpc_id, response }];
+            effects.extend(self.commit_to(commit)?);
+            Ok(effects)
         }
     }
 
@@ -515,6 +744,7 @@ impl RaftCore {
                         vote_granted: grant,
                     }),
                     changed,
+                    self.state.commit_index,
                 )?);
                 Ok(effects)
             }
@@ -530,8 +760,10 @@ impl RaftCore {
                         self.advance_epoch()?;
                     }
                     self.state.role = Role::Follower;
-                    self.state.leader = Some(req.leader_id);
+                    self.state.leader = Some(req.leader_id.clone());
                     effects.push(self.reset_timer()?);
+                    effects.extend(self.append_accepted(rpc_id, &req, changed)?);
+                    return Ok(effects);
                 }
                 effects.extend(self.reply(
                     rpc_id,
@@ -544,6 +776,7 @@ impl RaftCore {
                         read_context: req.read_context,
                     }),
                     changed,
+                    self.state.commit_index,
                 )?);
                 Ok(effects)
             }
@@ -558,9 +791,46 @@ impl RaftCore {
                         installed: false,
                     }),
                     changed,
+                    self.state.commit_index,
                 )
             }
         }
+    }
+
+    /// `AppendEntries` from the current leader of the current term.
+    fn append_accepted(
+        &mut self,
+        rpc_id: RpcId,
+        req: &raft_types::AppendRequest,
+        changed: bool,
+    ) -> Decisions {
+        let mut effects = vec![];
+        let accepted = replication::follower_append(
+            &self.state.log,
+            self.state.commit_index,
+            self.state.hard.current_term,
+            req,
+        )
+        .map_err(|e| e.to_string())?;
+        let response = RpcResponse::Append(accepted.response);
+        if let Some(write) = accepted.write {
+            write
+                .apply_to(&mut self.state.log)
+                .map_err(|e| e.to_string())?;
+            // The reply waits for this write to become durable.
+            effects.push(self.persist(
+                Continuation::Reply {
+                    rpc_id,
+                    response,
+                    commit: accepted.commit_to,
+                },
+                write.truncate_from,
+                write.entries,
+            )?);
+        } else {
+            effects.extend(self.reply(rpc_id, response, changed, accepted.commit_to)?);
+        }
+        Ok(effects)
     }
 
     fn well_formed_append(req: &raft_types::AppendRequest) -> bool {
@@ -607,10 +877,11 @@ impl RaftCore {
             Err(_) => None,
             _ => return Ok(vec![]),
         };
+        let kind = rpc.kind;
         self.state.rpcs.remove(&rpc_id);
         if response_term.is_some_and(|term| term > self.state.hard.current_term) {
             self.observe_term(response_term.ok_or("missing response term")?)?;
-            return Ok(vec![self.persist(Continuation::None, vec![])?]);
+            return Ok(vec![self.persist(Continuation::None, None, vec![])?]);
         }
         if self.state.role == Role::Candidate
             && sent == self.state.hard.current_term
@@ -628,8 +899,25 @@ impl RaftCore {
                 return self.become_leader();
             }
         }
+        if kind == RpcKind::Append
+            && self.state.role == Role::Leader
+            && sent == self.state.hard.current_term
+            && generation == self.state.epoch
+        {
+            return self.append_completed(rpc_id, peer, result);
+        }
         Ok(vec![])
     }
+}
+
+/// Standalone reads go through read authority, not the log.
+fn is_read(command: &ClientCommand) -> bool {
+    matches!(
+        command,
+        ClientCommand::Single(
+            Operation::Ping {} | Operation::Get { .. } | Operation::Strlen { .. }
+        )
+    )
 }
 
 fn snapshot_completion(

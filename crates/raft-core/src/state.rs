@@ -1,12 +1,13 @@
 use raft_types::{
-    CoreStatus, EffectId, HardState, LogIndex, LogicalTime, NodeId, RecoveredState, Role, RpcId,
-    RpcResponse, Term, TimerGeneration,
+    CoreStatus, EffectId, HardState, LocalToken, LogIndex, LogicalTime, NodeId, RecoveredState,
+    Role, RpcId, RpcResponse, Term, TimerGeneration,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     election::ElectionTimer,
     log::{Log, LogError},
+    replication::Progress,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +36,18 @@ pub(crate) struct State {
     pub durable_end: LogIndex,
     pub leader_ready: bool,
     pub heartbeat_generation: TimerGeneration,
+    /// Leader-only; rebuilt on every election win.
+    pub progress: BTreeMap<NodeId, Progress>,
+    /// Highest index already handed to `ApplyCommitted`.
+    pub apply_requested: LogIndex,
+    /// Proposals awaiting apply, keyed by log index; index + term identify the entry.
+    pub clients: BTreeMap<LogIndex, ClientWaiter>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ClientWaiter {
+    pub token: LocalToken,
+    pub term: Term,
 }
 
 #[derive(Debug)]
@@ -43,6 +56,8 @@ pub(crate) enum Continuation {
     Reply {
         rpc_id: RpcId,
         response: RpcResponse,
+        /// Commit index to adopt once the reply is released.
+        commit: LogIndex,
     },
     LeaderNoop,
     None,
@@ -95,6 +110,9 @@ impl State {
             durable_end,
             leader_ready: false,
             heartbeat_generation: TimerGeneration(0),
+            progress: BTreeMap::new(),
+            apply_requested: boundary,
+            clients: BTreeMap::new(),
         })
     }
 

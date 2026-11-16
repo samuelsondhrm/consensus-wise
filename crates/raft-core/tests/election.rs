@@ -598,7 +598,8 @@ fn client() -> RaftEvent {
 fn durable_noop_never_admits_clients_and_follower_redirects_known_hint() -> TestResult {
     let (mut core, _) = setup()?;
     let effects = leader(&mut core)?;
-    assert!(sends(&effects).iter().all(|e| matches!(e, Effect::SendRpc { message: RpcRequest::Append(r), .. } if r.prev_log_index == LogIndex(1) && r.prev_log_term == raft_types::Term(1) && r.entries.is_empty())));
+    // The first append starts before the no-op, so it carries it.
+    assert!(sends(&effects).iter().all(|e| matches!(e, Effect::SendRpc { message: RpcRequest::Append(r), .. } if r.prev_log_index == LogIndex(0) && matches!(r.entries.as_slice(), [only] if only.index == LogIndex(1)))));
     assert_eq!(core.status()?.commit_index, LogIndex(0));
     assert!(
         matches!(core.step(client()).as_slice(), [Effect::ReplyClient { response: raft_types::ClientResponse::Error(e), .. }] if e.code == raft_types::ErrorCode::Unavailable)
@@ -723,7 +724,9 @@ fn singleton_self_vote_and_noop_are_separately_durable() -> TestResult {
             ..
         }
     )));
-    assert_eq!(core.status()?.commit_index, LogIndex(0));
+    // A single voter commits its durable no-op alone and hands it to apply.
+    assert_eq!(core.status()?.commit_index, LogIndex(1));
+    assert!(effects.iter().any(|e| matches!(e, Effect::ApplyCommitted { entries } if matches!(entries.as_slice(), [only] if only.index == LogIndex(1)))));
     Ok(())
 }
 
