@@ -870,3 +870,54 @@ async fn committed_entries_apply_to_kv_and_report_results_to_core() -> TestResul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn apply_error_stops_actor_without_reporting_partial_results() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let (applied, mut applied_events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { .. } => {
+            let entry = |index, operation| raft_types::LogEntry {
+                index: LogIndex(index),
+                term: Term(1),
+                payload: raft_types::LogPayload::Client {
+                    key: RequestKey {
+                        client_id: "c".into(),
+                        request_id: index.to_string(),
+                    },
+                    command: ClientCommand::Single(operation),
+                },
+            };
+            vec![Effect::ApplyCommitted {
+                entries: vec![
+                    entry(
+                        1,
+                        Operation::Set {
+                            key: "k".into(),
+                            value: "v".into(),
+                        },
+                    ),
+                    entry(3, Operation::Get { key: "k".into() }),
+                ],
+            }]
+        }
+        event @ RaftEvent::Applied { .. } => {
+            let _ = applied.send(event);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    let client = tokio::spawn(exchange(address, ping()));
+    assert!(matches!(
+        timeout(WAIT, server).await??,
+        Err(ActorError::Apply(ApplyError::OutOfOrder {
+            expected: LogIndex(2),
+            got: LogIndex(3),
+        }))
+    ));
+    assert!(timeout(WAIT, client).await??.is_err());
+    assert!(applied_events.try_recv().is_err());
+    Ok(())
+}
