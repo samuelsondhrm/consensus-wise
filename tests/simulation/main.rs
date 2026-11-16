@@ -3,6 +3,7 @@ mod elections;
 mod engine;
 mod membership;
 mod recovery;
+mod replication;
 mod support;
 
 use engine::{Delivery, Simulator};
