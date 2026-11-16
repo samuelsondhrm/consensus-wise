@@ -1,12 +1,12 @@
-# Storage protocol (PIC2)
+# Storage protocol
 
-Status: S2, plus S4 storage-side snapshots. Implemented: logical log
-(`raft-core/src/log.rs`), WAL record codec and replay (`raft-storage/src/wal.rs`),
-memory backend (`raft-storage/src/memory.rs`), disk backend with `meta.json`
-(`raft-storage/src/file.rs`), snapshot publication, compaction, recovery and chunk
-reads (`raft-storage/src/snapshot.rs`, both backends), and pure replication helpers
-(`raft-core/src/replication.rs`). Not yet wired into `RaftCore::step`; core-side
-snapshot staging and the storage worker's snapshot commands are not built yet.
+The storage contract covers logical log operations, durable WAL persistence, and
+storage-side snapshot publication and recovery. Implementations are in
+`raft-core/src/log.rs` and `raft-storage`. Memory and file backends share WAL
+validation and snapshot helpers. `RaftCore::step` uses the replication helpers
+for log matching, peer progress and commitment. Core snapshot staging and runtime
+snapshot execution are unavailable; backend publication and chunk reads are
+synchronous storage APIs.
 
 ## Logical log
 
@@ -83,7 +83,7 @@ and `.log`. Nothing is marked committed.
 - `hard_state.current_term` is lower than the durable term;
 - same term, a vote was already durable, and `voted_for` differs (no double vote, no
   un-vote);
-- `truncate_from` is 0 or beyond last+1;
+- `truncate_from` is at/below the compacted boundary or beyond last+1;
 - entries do not start at `truncate_from` (or last+1) and stay contiguous.
 
 The same checks run on replay; a durable WAL that breaks them is `Corruption`.
@@ -150,8 +150,10 @@ Payload: the compact `serde_json` encoding of `StateMachineSnapshot`. Helpers in
   lowercase hex `sha256` (crate `sha2`, pinned in the workspace).
 - `verify_snapshot(meta, bytes)` checks version, ID (1-64 of `[A-Za-z0-9_-]`, since
   it becomes a file name and may come from a peer), length, sha256, that the payload
-  decodes, that `last_applied` equals the boundary, and that the configuration index
-  is not past it. Failures are `InvalidBatch`; on recovery they become `Corruption`.
+   decodes, that `last_applied` equals the boundary, that the configuration index
+   is not past it, and that the boundary has a representable following index.
+   A boundary of `u64::MAX` is invalid. Failures are `InvalidBatch`; on recovery
+   they become `Corruption`.
 
 `publish_snapshot(meta, bytes)` is the only compaction step:
 
@@ -219,32 +221,26 @@ Pure functions; term handling and effect plumbing stay in the core facade.
   available entries trigger the next send to that peer.
 - Commit: recomputed after each advancing reply and after each local receipt, with
   the leader counted at `durable_end`. Every commit increase emits one
-  `ApplyCommitted` with the entries after the last requested index, once.
+  `ApplyCommitted` with the entries after the last requested index, once. Its
+  complete acknowledgment range is consumed in FIFO order.
 - Clients: once the no-op is durable, writes and transactions become one `Client`
   entry and a waiter keyed by index + term. `Applied` answers it with the result, or
   `unavailable`/`unknown` when another term's entry won that index. Standalone reads,
-  `request_log`, `cluster_status` and membership still return `unavailable` until the
-  read-authority path lands. `ClientExpired` drops the waiter, never the entry.
+  `request_log` and `cluster_status` require read authority; membership also requires
+  staged catch-up and serialized reconfiguration. Those requests return
+  `unavailable`. `ClientExpired` drops the waiter, never the entry.
 - Runtime: `ApplyCommitted` applies each entry to the KV state machine in order and
   returns one `Applied`; an apply error stops the node.
-- Not yet: snapshot catch-up for peers behind the boundary (they receive nothing),
-  in-flight duplicate sharing, and read authority.
+- Compacted peers receive no replication batch because snapshot catch-up is
+  unavailable. In-flight duplicate proposals are not coalesced; application dedup
+  prevents repeated mutation and preserves the original result.
 
-## Proposed handoffs (need sign-off)
+## Runtime boundary
 
-**PIC4, worker completion.** One dedicated OS thread owns the `Storage` value and
-reads commands from a bounded channel in submission order. Each `Persist{effect_id,
-batch}` yields exactly one `RaftEvent::Persisted{effect_id, result}` sent back to the
-actor, in the same order. `effect_id` in the effect equals `batch.effect_id`. On the
-first `Err` the worker forwards it and then rejects later writes; core stops the node.
-`recover()` runs on that thread before the actor starts.
-
-**PIC3, snapshot payload.** Snapshot bytes are the compact `serde_json` encoding of
-`StateMachineSnapshot` (`values` is a `BTreeMap`, so keys are sorted; `dedup` sorted by
-`RequestKey`). Its `last_applied` must equal `SnapshotMeta.last_included_index`.
-`byte_len`/`sha256` are computed over exactly those bytes; `format_version` = 1.
-`SnapshotMeta` is stored next to the bytes in `snapshots/`.
-
-**PIC1, core use.** Build `Log::new(&recovered)` in `State::new` instead of keeping the
-raw `RecoveredState.log`; compute status configs with `effective_configuration()` and
-`configuration_at(commit_index)`.
+The ordered storage worker owns the backend and performs recovery before serving.
+Persist effects are submitted FIFO; receipts identify the exact batch. A WAL
+persistence error is fail-stop. Snapshot validation failures are `InvalidBatch`
+and do not publish; storage I/O and corruption errors remain fatal. Snapshot
+publication, manifest/hash validation, WAL checkpointing,
+compaction and chunk reads are provided by the storage backends. Core/runtime snapshot
+creation, transfer and installation are unavailable end to end.

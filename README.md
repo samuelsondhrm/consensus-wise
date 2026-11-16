@@ -26,10 +26,10 @@ The intended system follows these specifications:
 | Deployment           | Docker Compose, with Portainer CE and Dozzle for local operations                                      |
 
 The current implementation provides shared contracts, persistence-gated election
-transitions, deterministic simulation, an ordered storage worker, memory/file WAL
-backends, and a TCP actor runtime. Core replication integration, client authority,
-snapshot execution and deployment remain incomplete; this is not yet a complete
-replicated service.
+transitions, durable log replication and committed writes/transactions, complete
+retry-result caching, deterministic simulation, memory/file WAL and snapshot
+storage, and a TCP actor runtime. Read authority, membership changes, snapshot
+transfer/execution and deployment remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -56,19 +56,28 @@ cargo run -p raft-server --locked -- --help
 cargo run -p raft-cli --locked -- --help
 ```
 
-The binaries accept a server configuration path and a client seed address:
+The binaries accept a server configuration path and a client target address.
+
+Each server has a distinct node ID, endpoint and data directory. All four share
+the same cluster ID and initial voter configuration; a majority requires three
+voters. These commands illustrate one server and a client request, not the entire
+cluster:
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json
-cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute ping
+cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute set example value
 ```
 
 The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
 resets. Followers reply with `not_leader`. Leaders replicate and apply writes and
-transactions; standalone reads and admin requests return `unavailable` until read
-authority is integrated.
+transactions. Standalone reads and diagnostics await read authority; membership
+requests also require their staging and reconfiguration lifecycle.
+
+The CLI requires an explicit request identity and does not automatically follow
+redirects. Target the current leader. Reuse the same client/request ID only for an
+identical retry; a new operation needs a new request ID.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config
@@ -81,6 +90,7 @@ The server tests cover disk recovery and process restart.
 
 ```sh
 cargo test -p raft-server --test config --locked
+cargo test -p raft-server --test process_election --locked
 ```
 
 ### Tests and checks

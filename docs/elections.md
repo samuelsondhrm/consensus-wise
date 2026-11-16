@@ -34,16 +34,17 @@ completions. It neither samples a clock nor performs network or disk I/O.
   a deadline does not invalidate votes already requested.
 
 On election, the leader appends and persists a current-term no-op. Its matching
-durable receipt enables immediate heartbeat emission and subsequent 200 ms
-heartbeat timers, not client service. Heartbeats reference the locally durable
-log boundary. Incoming well-formed same/current-term leader contact resets the
-election deadline even when its log prefix is unmatched. AppendEntries replies
-remain conservative rejections: this increment does not implement log matching,
-replication progress, or no-op commitment. Snapshot requests are rejected without
-pretending installation occurred; higher terms still become durable.
+durable receipt starts per-peer replication and subsequent 200 ms heartbeat
+timers. AppendEntries matching and suffix repair use the shared replication
+helpers; successful replies wait for the corresponding durable writes. Commit
+advancement uses a unique voter quorum and the current-term rule, counting the
+leader only through its durable log end. Incoming well-formed same/current-term
+leader contact resets the election deadline even when its log prefix is
+unmatched. Snapshot requests are still rejected without pretending installation
+occurred; higher terms become durable before the rejection reply.
 
-The heartbeat interval is currently fixed at 200 ms in core. The actor must
-connect configurable runtime heartbeat timing before supporting other intervals.
+The heartbeat interval is fixed at 200 ms in core. The runtime heartbeat
+configuration field does not change this interval.
 
 Persistence effects must be executed in emission order. Acknowledgments may be
 delivered out of order; core holds dependent actions until the acknowledged
@@ -55,14 +56,22 @@ These semantics alone do not authorize client service. Writes and transactions a
 admitted once the leader's no-op is durable and answered after commitment and apply;
 standalone reads still need the read-authority barrier in the frozen contract.
 
-## Handoff and evidence limits
+The state machine caches complete results for mutating requests, transactions,
+and configuration entries. An identical request at a later log index advances
+the applied boundary without executing twice. Conflicting request identities
+are rejected before proposal using retained log entries and recovered snapshot
+identities; a conflicting committed entry remains a fail-stop invariant error.
+Cache records survive snapshot export/restore and are not evicted.
 
-The runtime now has an actor, TCP transport, and filesystem WAL recovery. The
+## Runtime boundary
+
+The runtime owns an actor, TCP transport, and filesystem WAL recovery. The
 actor handles timeout selection using the configured election range and feeds the
 selected delay, generation, and logical time back into core before arming the
-returned timer. These components still do not establish a complete replicated
-service: the core facade rejects AppendEntries, and actor apply/read/snapshot
-effects remain unsupported.
+returned timer. The actor serially applies committed entries and returns ordered
+results to core before client replies. A failed apply batch stops the actor
+without reporting a partial success. Standalone read serving, membership
+admission and runtime snapshot execution are unavailable.
 
 Keep these evidence levels distinct:
 
@@ -72,10 +81,13 @@ Keep these evidence levels distinct:
 2. **Storage-worker pair test:** core and the real ordered worker can be connected
    in a focused test using memory storage. This verifies the worker handoff and
    persistence ordering, not actor runtime integration or a cluster.
-3. **G2 integration:** four real processes, TCP, and durable storage must support
-   election, leader crash/re-election among the remaining three, and restart
-   without double voting. This is not complete until those components and gate
-   evidence exist. A simulated durable-memory restart is not a real disk restart.
+3. **Native process regression:** `process_election` starts four servers with
+   separate durable directories, crashes the elected leader, retries an identical
+   append through the remaining three, and checks its original result is applied
+   once. The isolated restart phase persists a granted vote, crashes the process,
+   and verifies that recovery rejects a different candidate in that same term.
+   This is actual process coverage, distinct from simulation; it
+   does not establish ReadIndex, partition safety or membership behavior.
 
 The timer-selection event/effect variants extend the in-process API only; wire
 RPCs and storage formats are unchanged.
@@ -88,12 +100,12 @@ fail-stop. This policy does not relax ordinary WAL persistence failures.
 Untracked successful snapshot completions cannot change log, configuration,
 commit or applied boundaries.
 
-Snapshot transfer/install is not implemented yet. All incoming snapshot RPCs,
+Core does not stage or install snapshot transfers. All incoming snapshot RPCs,
 including stale snapshots, are rejected with `accepted=false`, `installed=false`,
 and `next_offset=0`; no snapshot effect is emitted. A higher request term still
-must be persisted before replying. Correlated transfer staging, rejection replies
-for failed installs, and actual retry/install execution remain future integration
-work, not behavior supplied by ignoring a completion.
+must be persisted before replying. No active transfer exists for receipt
+correlation or offset resumption; ignoring a completion does not execute a retry
+or an installation.
 
 ## Run the checks
 
@@ -102,6 +114,8 @@ cargo test -p raft-core --test election --locked
 cargo test -p raft-core --test simulation --locked
 cargo test -p raft-runtime --test election --locked
 cargo test -p raft-core --test snapshot --locked
+cargo test -p raft-storage --test snapshot --locked
+cargo test -p raft-server --test process_election --locked
 scripts/check.sh
 ```
 

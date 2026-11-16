@@ -41,15 +41,17 @@ or KV dependency. There is no Raft library dependency.
 All shared IDs, log entries, commands, results, events/effects and status records
 come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
 nonempty strings at construction/decoding. The actor checks explicit request
-keys for a nonblank client ID and a canonical decimal request ID. Client sequence
-allocation and deduplication follow the client and application contracts.
+keys for a nonblank client ID and a canonical decimal request ID. The CLI requires
+explicit identity overrides and does not persist a session identity or
+automatically follow redirects. Wire-level stable request keys and the replicated
+application cache provide retry deduplication independently of CLI ergonomics.
 Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally
 use empty struct variants to encode empty JSON objects. Strlen accepts strlen but
 always encodes strln. Domain representations are reused by wire DTOs.
 
-RecoveredState is a trusted, storage-validated input, not raw WAL data. PIC2 must
-validate log continuity, identity, snapshots, hashes and configuration history.
-PIC4 must restore the decoded application snapshot before delivering events.
+RecoveredState is a trusted, storage-validated input, not raw WAL data. Storage
+recovery validates log continuity, identity, snapshots, hashes and configuration
+history. The actor restores the decoded application snapshot before delivering events.
 Core starts as follower with unknown leader, recovered term/vote and commit/applied
 at the snapshot boundary (zero without a snapshot). A retained durable suffix is
 not automatically committed. Effective membership comes from its latest config
@@ -66,9 +68,10 @@ Status derives effective membership from `Log::effective_configuration()` and
 committed membership from `Log::configuration_at(commit_index)`. Construction
 and status lookups propagate `LogError` rather than substituting a configuration.
 
-Contract v1.1 (see decisions.md) revises these seams. CreateSnapshot carries the
+Contract v1.1 (see decisions.md) specifies these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
-snapshot bytes, with chunks staged in core memory, so there is no staged handle type.
+snapshot bytes, so there is no staged handle type. Core chunk staging and runtime
+snapshot execution are unavailable.
 The filesystem backend validates the configured cluster and node identity
 against meta.json during WAL recovery. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and
@@ -80,11 +83,13 @@ delay through SelectElectionTimeout; the actor samples within the configured
 range and returns ElectionTimeoutSelected with the generation and logical time.
 Core then supplies the timer delay and generation through ArmTimer.
 
-Follower client requests yield NotLeader. Elections and vote RPC handling are core
-responsibilities; they do not imply working append replication, client service, or
-network execution. Storage failures stop the node, and a stopped core produces no
-further effects. Local status() is an inspection API: exposing cluster_status over
-the network still requires the frozen leader authority barrier.
+Follower client requests yield NotLeader with a nullable leader hint. Leaders
+propose writes and transactions after their no-op is durable and reply after
+current-term quorum commitment and local application. Standalone reads,
+diagnostics and membership requests return Unavailable. WAL persistence failures
+stop the node; recoverable snapshot validation errors do not. A stopped core
+produces no further effects. Local status() is an inspection API, not a public
+read-authority bypass.
 
 Storage and application traits have explicit unavailable defaults, implemented by
 UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
@@ -99,8 +104,8 @@ Recovery checks the configured cluster and node identity and replays the WAL.
 After recovery succeeds, the runtime binds the configured listener and samples
 the initial election delay from the configured range. `serve_node_until` restores
 KV at the recovered snapshot boundary if a snapshot is available, constructs the
-core, and starts accepting requests. The current disk backend recovers WAL state.
-Disk snapshot recovery is part of the snapshot integration.
+core, and starts accepting requests. File storage validates the published snapshot
+and recovers its retained WAL suffix; the actor restores KV before serving.
 
 Storage or bind errors exit startup with a nonzero status. The worker owns the
 lock alongside its backend, so cancellation cannot release the lock while the
@@ -138,8 +143,12 @@ reports Busy before admission. Exhausting the actor's deferred-effect capacity
 reports a runtime error.
 
 The actor handles SelectElectionTimeout, Persist, SendRpc, ReplyRpc, ReplyClient,
-ArmTimer, EmitEvent and StopNode. Apply, read serving and snapshot effects fail explicitly until
-their handlers are available.
+ArmTimer, ApplyCommitted, EmitEvent and StopNode. Apply runs serially and returns
+ordered AppliedEntry results to core; any apply failure terminates the actor
+without an Applied event or partial success reply. Each emitted apply batch has
+one complete acknowledgment range. Core accepts these ranges in FIFO order and
+rejects partial, skipped, duplicate or out-of-order results. Read serving and
+snapshot effects are unsupported.
 
 ### Runtime logs and shutdown
 
@@ -171,9 +180,11 @@ When the actor already failed, the original error is returned and any drain
 failure is also logged. An in-progress storage call must return before the
 worker can finish shutdown.
 
-Snapshot application data is a typed handoff schema containing sorted KV maps,
-last_applied and complete dedup records. PIC2/PIC3 must review canonical dedup ordering,
-validation and serialized format before implementing persistence. The frame codec
+Snapshot application data contains sorted KV maps, last_applied and complete
+dedup records. Mutations and transactions retain their canonical payload and
+original result, so retries do not re-execute operations. Core rejects conflicting
+identities before proposal; conflicting committed payloads fail-stop. Snapshot
+restore rejects duplicate cache keys and mismatched payload keys. The frame codec
 validates wire version, payload bounds and UTF-8/JSON envelopes. Request identity
 and application admission validation remain separate from framing; decoding a
 request is not evidence that it can be proposed or applied.
@@ -186,6 +197,9 @@ FIFO insertion order. Timer event timestamps must match delivery timestamps.
 Unknown destinations and scheduling into the logical past are rejected.
 
 step() delivers one event to the real core and records the event/effects in trace.
-It never fabricates durable receipts or network replies. Explicit schedules replay
-without a seed or wall clock. Random faults, seed capture, persistence models and
-full safety invariants are later sprint work; PIC2/PIC3/PIC4 contribute their models.
+It never fabricates durable receipts or network replies. Test drivers execute
+memory persistence and schedule acknowledgments and actual core RPCs explicitly.
+Explicit schedules replay without a seed or wall clock. Election and replication
+scenarios cover durable voting, quorum, suffix repair and restart. The server's
+native process test exercises real TCP and filesystem recovery separately;
+randomized fault generation and seed capture are not provided by the simulator.
