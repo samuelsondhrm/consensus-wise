@@ -14,3 +14,6 @@ raft-types.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 raft-transport.workspace = true
+
+[dev-dependencies]
+kv-state-machine.workspace = true

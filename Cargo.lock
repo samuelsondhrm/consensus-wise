@@ -257,6 +257,7 @@ name = "raft-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "kv-state-machine",
  "raft-transport",
  "raft-types",
  "serde",

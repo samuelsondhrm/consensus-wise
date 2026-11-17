@@ -647,6 +647,61 @@ mod tests {
 }
 
 #[cfg(test)]
+mod course_tests {
+    use super::*;
+    use kv_state_machine::{KvStateMachine, StateMachine};
+    use raft_types::{ApplyResult, LogPayload};
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Step {
+        args: Vec<String>,
+        stdout: Vec<String>,
+    }
+
+    /// Each step's CLI words, applied in order to one state machine, print the expected stdout.
+    #[test]
+    fn course_sequence_prints_expected_stdout() -> Result<(), Box<dyn std::error::Error>> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let steps: Vec<Step> =
+            serde_json::from_str(include_str!("../../../tests/fixtures/course-sequence.json"))?;
+        let mut kv = KvStateMachine::default();
+        for (index, step) in (1..).zip(&steps) {
+            let identity =
+                ["--client-id", "course", "--request-id", &index.to_string()].map(String::from);
+            let words = step.args.iter().map(|word| {
+                if Path::new(word).extension().is_some_and(|ext| ext == "json") {
+                    root.join(word).display().to_string()
+                } else {
+                    word.clone()
+                }
+            });
+            let args = Args::try_parse_from(
+                ["raft-cli", "--node", "a:1"]
+                    .map(String::from)
+                    .into_iter()
+                    .chain(identity)
+                    .chain(words),
+            )?;
+            let Request::Execute { key, command } = args.request()? else {
+                return Err(format!("step {index} is not an execute request").into());
+            };
+            let ApplyResult::Client(result) =
+                kv.apply(LogIndex(index), &LogPayload::Client { key, command })?
+            else {
+                return Err(format!("step {index} produced no client result").into());
+            };
+            let printed = match &result {
+                ClientResult::Single(single) => vec![render(single)],
+                ClientResult::Transaction(batch) => batch.iter().map(render).collect(),
+            };
+            assert_eq!(printed, step.stdout, "step {index}: {:?}", step.args);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 mod redirect_tests {
     use super::*;
     use raft_transport::codec::{WIRE_VERSION, decode_request, encode_response};
