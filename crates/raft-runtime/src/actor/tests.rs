@@ -921,3 +921,78 @@ async fn apply_error_stops_actor_without_reporting_partial_results() -> TestResu
     assert!(applied_events.try_recv().is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn invalid_transaction_never_reaches_core() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let (received, mut events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| {
+        let _ = received.send(event);
+        Vec::new()
+    });
+    let (address, server) = start(actor).await?;
+    let invalid = Request::Execute {
+        key: RequestKey {
+            client_id: "client".into(),
+            request_id: "1".into(),
+        },
+        command: ClientCommand::Transaction(Vec::new()),
+    };
+    assert!(matches!(
+        exchange(address, invalid).await?,
+        Response::Error { error }
+            if error.code == ErrorCode::InvalidRequest && error.outcome == Outcome::NotSubmitted
+    ));
+    server.abort();
+    assert!(server.await.is_err());
+    assert!(events.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn conflicting_committed_request_stops_actor_without_completion() -> TestResult {
+    use raft_types::{LogEntry, LogPayload};
+
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let key = RequestKey {
+        client_id: "same-client".into(),
+        request_id: "1".into(),
+    };
+    let expected = key.clone();
+    let (applied, mut completions) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| match event {
+        RaftEvent::ClientReceived { .. } => {
+            let entries = [(1, "first"), (2, "different")]
+                .into_iter()
+                .map(|(index, value)| LogEntry {
+                    index: LogIndex(index),
+                    term: Term(1),
+                    payload: LogPayload::Client {
+                        key: key.clone(),
+                        command: ClientCommand::Single(Operation::Append {
+                            key: "k".into(),
+                            value: value.into(),
+                        }),
+                    },
+                })
+                .collect();
+            vec![Effect::ApplyCommitted { entries }]
+        }
+        RaftEvent::Applied { .. } => {
+            let _ = applied.send(event);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    let client = tokio::spawn(exchange(address, ping()));
+    assert!(matches!(
+        timeout(WAIT, server).await??,
+        Err(ActorError::Apply(ApplyError::RequestConflict(key))) if key == expected
+    ));
+    assert!(timeout(WAIT, client).await??.is_err());
+    assert!(timeout(WAIT, completions.recv()).await?.is_none());
+    Ok(())
+}
