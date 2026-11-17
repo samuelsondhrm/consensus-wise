@@ -207,6 +207,227 @@ fn commit_client_entry(core: &mut RaftCore, index: u64) -> TestResult {
 }
 
 #[test]
+fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult {
+    let mut core = core()?;
+    let request = ClientRequest::Execute(ClientCommand::Single(Operation::Get { key: "k".into() }));
+    let read = |core: &mut RaftCore, token| {
+        core.step(RaftEvent::ClientReceived {
+            local_token: LocalToken(token),
+            key: RequestKey {
+                client_id: "reader".into(),
+                request_id: token.to_string(),
+            },
+            request: request.clone(),
+            deadline: LogicalTime(10_000),
+        })
+    };
+    assert!(matches!(
+        read(&mut core, 1).as_slice(),
+        [Effect::ReplyClient {
+            response: raft_types::ClientResponse::NotLeader(_),
+            ..
+        }]
+    ));
+    let committed = make_ready_leader(&mut core, 0)?;
+    assert!(
+        committed
+            .iter()
+            .any(|effect| matches!(effect, Effect::ApplyCommitted { .. }))
+    );
+    let first = read(&mut core, 2);
+    let (rpc_id, generation, context) = first
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+        .ok_or("missing read heartbeat")?;
+    assert!(
+        !first
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let queued = read(&mut core, 3);
+    assert_eq!(queued, Vec::<Effect>::new());
+    let stale = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: false,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: None,
+        })),
+    });
+    assert_eq!(stale, Vec::<Effect>::new());
+    let second = first
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                ..
+            } if peer.as_ref() == "n3" => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+        .ok_or("missing second read heartbeat")?;
+    let served = core.step(RaftEvent::RpcCompleted {
+        rpc_id: second.0,
+        peer: node("n3")?,
+        sent_term: Term(1),
+        generation: second.1,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: false,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert!(served.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(2),
+            read_index: LogIndex(1),
+            ..
+        }
+    )));
+    assert!(served.iter().any(|effect| matches!(effect,
+        Effect::SendRpc { message: RpcRequest::Append(append), .. }
+            if append.read_context.is_some_and(|next| next != context))));
+    Ok(())
+}
+
+#[test]
+fn higher_term_cancels_pending_read() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let effects = core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(8),
+        key: RequestKey {
+            client_id: "reader".into(),
+            request_id: "8".into(),
+        },
+        request: ClientRequest::ClusterStatus,
+        deadline: LogicalTime(10_000),
+    });
+    let (rpc_id, generation, context) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                message: RpcRequest::Append(append),
+                ..
+            } => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+        .ok_or("missing read heartbeat")?;
+    let cancelled = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(2),
+            success: false,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert!(cancelled.iter().any(|effect| matches!(
+        effect,
+        Effect::ReplyClient {
+            local_token: LocalToken(8),
+            response: raft_types::ClientResponse::NotLeader(_)
+        }
+    )));
+    assert!(
+        !cancelled
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    Ok(())
+}
+
+#[test]
+fn log_view_pages_snapshot_suffix_and_commit_labels() -> TestResult {
+    let configuration = core()?.status()?.effective_configuration;
+    let snapshot = raft_types::RecoveredSnapshot {
+        meta: raft_types::SnapshotMeta {
+            format_version: 1,
+            snapshot_id: "s10".into(),
+            last_included_index: LogIndex(10),
+            last_included_term: Term(1),
+            committed_configuration: configuration,
+            byte_len: 0,
+            sha256: String::new(),
+        },
+        state_machine: raft_types::StateMachineSnapshot {
+            last_applied: LogIndex(10),
+            ..Default::default()
+        },
+    };
+    let mut core = core_with_log(vec![noop(11, 1), noop(12, 1)], Some(snapshot))?;
+    make_ready_leader(&mut core, 12)?;
+    let proposal = submit(
+        &mut core,
+        14,
+        RequestKey {
+            client_id: "writer".into(),
+            request_id: "14".into(),
+        },
+        set_command("v"),
+    );
+    assert!(
+        proposal
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { .. }))
+    );
+    let page = core.log_view(Some(LogIndex(1)), Some(2));
+    assert_eq!(
+        page.snapshot_meta
+            .as_ref()
+            .map(|meta| meta.last_included_index),
+        Some(LogIndex(10))
+    );
+    assert_eq!(
+        page.entries
+            .iter()
+            .map(|entry| entry.entry.index)
+            .collect::<Vec<_>>(),
+        vec![LogIndex(11), LogIndex(12)]
+    );
+    assert!(page.entries.iter().all(|entry| entry.committed));
+    assert_eq!(page.next_from, Some(LogIndex(13)));
+    let suffix = core.log_view(Some(page.next_from.ok_or("missing next page")?), Some(2));
+    assert_eq!(
+        suffix
+            .entries
+            .iter()
+            .map(|entry| entry.committed)
+            .collect::<Vec<_>>(),
+        vec![true, false]
+    );
+    assert_eq!(suffix.next_from, None);
+    Ok(())
+}
+
+#[test]
 fn partial_apply_ack_for_requested_batch_fails_stop() -> TestResult {
     let mut core = core_with_log(vec![noop(1, 1), noop(2, 1)], None)?;
     let committed = make_ready_leader(&mut core, 2)?;

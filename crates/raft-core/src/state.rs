@@ -1,6 +1,7 @@
 use raft_types::{
-    CoreStatus, EffectId, HardState, LocalToken, LogIndex, LogPayload, LogicalTime, NodeId,
-    RecoveredState, RequestKey, Role, RpcId, RpcResponse, Term, TimerGeneration,
+    ClientRequest, Configuration, CoreStatus, EffectId, HardState, LocalToken, LogIndex,
+    LogPayload, LogicalTime, NodeId, ReadContext, RecoveredState, RequestKey, Role, RpcId,
+    RpcResponse, SnapshotMeta, Term, TimerGeneration,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -44,6 +45,9 @@ pub(crate) struct State {
     pub clients: BTreeMap<LogIndex, ClientWaiter>,
     /// Request identities retained by the recovered snapshot state machine.
     pub snapshot_requests: BTreeMap<RequestKey, LogPayload>,
+    pub snapshot_meta: Option<SnapshotMeta>,
+    pub read_rounds: BTreeMap<ReadContext, ReadRound>,
+    pub pending_reads: VecDeque<(LocalToken, ClientRequest)>,
     /// End indexes of committed batches awaiting ordered apply acknowledgements.
     pub apply_batches: VecDeque<LogIndex>,
 }
@@ -52,6 +56,15 @@ pub(crate) struct State {
 pub(crate) struct ClientWaiter {
     pub token: LocalToken,
     pub term: Term,
+}
+
+#[derive(Debug)]
+pub(crate) struct ReadRound {
+    pub token: LocalToken,
+    pub request: ClientRequest,
+    pub term: Term,
+    pub configuration: Configuration,
+    pub votes: BTreeSet<NodeId>,
 }
 
 #[derive(Debug)]
@@ -80,6 +93,7 @@ pub(crate) struct Pending {
 pub(crate) enum RpcKind {
     Vote,
     Append,
+    Read(ReadContext),
 }
 
 #[derive(Debug)]
@@ -93,6 +107,10 @@ pub(crate) struct SentRpc {
 impl State {
     pub fn new(recovered: RecoveredState, timer: ElectionTimer) -> Result<Self, LogError> {
         let log = Log::new(&recovered)?;
+        let snapshot_meta = recovered
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.meta.clone());
         let snapshot_requests = recovered.snapshot.map_or_else(BTreeMap::new, |snapshot| {
             snapshot
                 .state_machine
@@ -126,6 +144,9 @@ impl State {
             apply_requested: boundary,
             clients: BTreeMap::new(),
             snapshot_requests,
+            snapshot_meta,
+            read_rounds: BTreeMap::new(),
+            pending_reads: VecDeque::new(),
             apply_batches: VecDeque::new(),
         })
     }
