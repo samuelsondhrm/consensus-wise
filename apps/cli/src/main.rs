@@ -497,3 +497,213 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod redirect_tests {
+    use super::*;
+    use raft_transport::codec::{WIRE_VERSION, decode_request, encode_response};
+    use raft_transport::protocol::ResponseEnvelope;
+    use std::{
+        io::{Read, Write},
+        net::{TcpListener, TcpStream},
+        sync::mpsc::{self, Receiver},
+        thread,
+    };
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    enum Reply {
+        Send(Response),
+        Garbage,
+        Silent,
+    }
+
+    fn bind() -> std::io::Result<(TcpListener, String)> {
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let address = listener.local_addr()?.to_string();
+        Ok((listener, address))
+    }
+
+    /// Answers one connection per reply and reports every request it read.
+    fn serve(listener: TcpListener, replies: Vec<Reply>) -> Receiver<RequestEnvelope> {
+        let (seen, received) = mpsc::channel();
+        thread::spawn(move || {
+            for reply in replies {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    return;
+                };
+                let Some(request) = read_request(&mut stream) else {
+                    return;
+                };
+                let id = request.id.clone();
+                // Tests that ignore a node drop its receiver; keep answering anyway.
+                seen.send(request).ok();
+                let written = match reply {
+                    Reply::Send(response) => encode_response(&ResponseEnvelope {
+                        version: WIRE_VERSION,
+                        id,
+                        response,
+                    })
+                    .map_or(Ok(()), |frame| stream.write_all(&frame)),
+                    Reply::Garbage => stream.write_all(&[0, 0, 0, 3, b'{', b'{', b'{']),
+                    Reply::Silent => {
+                        thread::sleep(Duration::from_secs(2));
+                        Ok(())
+                    }
+                };
+                if written.is_err() {
+                    return;
+                }
+            }
+        });
+        received
+    }
+
+    fn read_request(stream: &mut TcpStream) -> Option<RequestEnvelope> {
+        let mut header = [0; 4];
+        stream.read_exact(&mut header).ok()?;
+        let length = usize::try_from(u32::from_be_bytes(header)).ok()?;
+        let mut frame = header.to_vec();
+        frame.resize(header.len() + length, 0);
+        stream.read_exact(frame.get_mut(header.len()..)?).ok()?;
+        decode_request(&frame).ok()
+    }
+
+    fn not_leader(hint: Option<&str>) -> Reply {
+        Reply::Send(Response::NotLeader {
+            leader_id: None,
+            leader_address: hint.map(Into::into),
+            retryable: true,
+        })
+    }
+
+    fn appended() -> Response {
+        Response::Ok {
+            result: ResponseResult::Client(ClientSuccess::Execution(ClientResult::Single(
+                OperationResult::Ok {},
+            ))),
+        }
+    }
+
+    fn append_request() -> Request {
+        Request::Execute {
+            key: RequestKey {
+                client_id: "ruby".into(),
+                request_id: "9".into(),
+            },
+            command: ClientCommand::Single(Operation::Append {
+                key: "k".into(),
+                value: "v".into(),
+            }),
+        }
+    }
+
+    fn client(seeds: &[&str], timeout_ms: u64) -> Result<Args, clap::Error> {
+        let mut words = vec!["raft-cli".to_owned()];
+        for seed in seeds {
+            words.extend(["--node".to_owned(), (*seed).to_owned()]);
+        }
+        words.extend(["--timeout-ms".into(), timeout_ms.to_string()]);
+        words.push("cluster-status".into());
+        Args::try_parse_from(words)
+    }
+
+    fn requests(received: &Receiver<RequestEnvelope>) -> Vec<Request> {
+        received
+            .try_iter()
+            .map(|envelope| envelope.request)
+            .collect()
+    }
+
+    #[test]
+    fn follows_hints_across_leader_changes_with_the_same_key() -> TestResult {
+        let (old_listener, old) = bind()?;
+        let (stale_listener, stale) = bind()?;
+        let (leader_listener, leader) = bind()?;
+        let old_seen = serve(old_listener, vec![not_leader(Some(&stale))]);
+        let stale_seen = serve(stale_listener, vec![not_leader(Some(&leader))]);
+        let leader_seen = serve(leader_listener, vec![Reply::Send(appended())]);
+
+        let response = client(&[&old], 5_000)?.send(append_request())?;
+
+        assert_eq!(response, appended());
+        let sent = [old_seen, stale_seen, leader_seen]
+            .iter()
+            .flat_map(requests)
+            .collect::<Vec<_>>();
+        assert_eq!(sent, vec![append_request(); 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_self_hint_moves_to_the_next_seed() -> TestResult {
+        let (silent_listener, no_hint) = bind()?;
+        let (self_listener, self_hint) = bind()?;
+        let (leader_listener, leader) = bind()?;
+        serve(silent_listener, vec![not_leader(None)]);
+        serve(self_listener, vec![not_leader(Some(&self_hint))]);
+        let leader_seen = serve(leader_listener, vec![Reply::Send(appended())]);
+
+        let response = client(&[&no_hint, &self_hint, &leader], 5_000)?.send(append_request())?;
+
+        assert_eq!(response, appended());
+        assert_eq!(requests(&leader_seen), vec![append_request()]);
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_reply_and_dead_seed_fall_through() -> TestResult {
+        let (dead_listener, dead) = bind()?;
+        drop(dead_listener);
+        let (broken_listener, broken) = bind()?;
+        let (leader_listener, leader) = bind()?;
+        serve(broken_listener, vec![Reply::Garbage]);
+        serve(leader_listener, vec![Reply::Send(appended())]);
+
+        let response = client(&[&dead, &broken, &leader], 5_000)?.send(append_request())?;
+
+        assert_eq!(response, appended());
+        Ok(())
+    }
+
+    #[test]
+    fn redirect_loop_stops_after_the_attempt_limit() -> TestResult {
+        let (first_listener, first) = bind()?;
+        let (second_listener, second) = bind()?;
+        let first_seen = serve(
+            first_listener,
+            (0..MAX_ATTEMPTS)
+                .map(|_| not_leader(Some(&second)))
+                .collect(),
+        );
+        let second_seen = serve(
+            second_listener,
+            (0..MAX_ATTEMPTS)
+                .map(|_| not_leader(Some(&first)))
+                .collect(),
+        );
+
+        let response = client(&[&first], 5_000)?.send(append_request())?;
+
+        assert!(matches!(response, Response::NotLeader { .. }));
+        let attempts = requests(&first_seen).len() + requests(&second_seen).len();
+        assert_eq!(attempts, MAX_ATTEMPTS);
+        Ok(())
+    }
+
+    #[test]
+    fn silent_leader_fails_at_the_total_deadline() -> TestResult {
+        let (silent_listener, silent) = bind()?;
+        let (unused_listener, unused) = bind()?;
+        serve(silent_listener, vec![Reply::Silent]);
+        let unused_seen = serve(unused_listener, vec![Reply::Send(appended())]);
+        let started = Instant::now();
+
+        let result = client(&[&silent, &unused], 300)?.send(append_request());
+
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(requests(&unused_seen).is_empty());
+        Ok(())
+    }
+}
