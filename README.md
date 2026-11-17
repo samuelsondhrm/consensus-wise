@@ -75,9 +75,9 @@ resets. Followers reply with `not_leader`. Leaders replicate and apply writes an
 transactions. Standalone reads and diagnostics await read authority; membership
 requests also require their staging and reconfiguration lifecycle.
 
-The CLI requires an explicit request identity and does not automatically follow
-redirects. Target the current leader. Reuse the same client/request ID only for an
-identical retry; a new operation needs a new request ID.
+The CLI requires an explicit request identity. It follows `not_leader` hints with the
+same request key, within 5 attempts and one total deadline. Reuse the same
+client/request ID only for an identical retry; a new operation needs a new request ID.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config

@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     fs,
     path::PathBuf,
     process::ExitCode,
@@ -12,6 +13,9 @@ use raft_types::{
     RequestKey,
 };
 use serde::Deserialize;
+
+/// Total sends across seeds and redirects for one request.
+const MAX_ATTEMPTS: usize = 5;
 
 #[derive(Debug, Parser)]
 #[command(about = "Raft KV client")]
@@ -178,20 +182,40 @@ impl Args {
             id: "cli-1".into(),
             request,
         };
-        let mut last_error = String::new();
-        for address in &self.nodes {
+        let mut pending: VecDeque<String> = self.nodes.iter().cloned().collect();
+        let mut last = Err("no seed node answered".to_owned());
+        // shortcut: no backoff retry while an election is in progress, rerun with the same identity.
+        for _ in 0..MAX_ATTEMPTS {
+            let Some(address) = pending.pop_front() else {
+                break;
+            };
             if Instant::now() >= deadline {
                 return Err("deadline expired".into());
             }
-            match raft_transport::send_with_deadline(address, &envelope, deadline) {
-                Ok(reply) => return Ok(reply.response),
+            match raft_transport::send_with_deadline(&address, &envelope, deadline) {
+                Ok(reply) => match reply.response {
+                    Response::NotLeader {
+                        ref leader_address, ..
+                    } => {
+                        match leader_address {
+                            Some(hint) if *hint != address => {
+                                eprintln!("{address}: not leader, redirecting to {hint}");
+                                pending.retain(|queued| queued != hint);
+                                pending.push_front(hint.clone());
+                            }
+                            _ => eprintln!("{address}: not leader, no usable hint"),
+                        }
+                        last = Ok(reply.response);
+                    }
+                    response => return Ok(response),
+                },
                 Err(error) => {
                     eprintln!("{address}: {error}");
-                    last_error = error.to_string();
+                    last = Err(format!("no node answered: {error}"));
                 }
             }
         }
-        Err(format!("no seed node answered: {last_error}"))
+        last
     }
 }
 
@@ -242,7 +266,6 @@ fn report(response: Response) -> ExitCode {
             eprintln!("unexpected response: {result:?}");
             ExitCode::FAILURE
         }
-        // shortcut: redirects are reported, not followed, until the redirect loop exists.
         Response::NotLeader {
             leader_id,
             leader_address,

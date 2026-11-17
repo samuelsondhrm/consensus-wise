@@ -42,8 +42,8 @@ All shared IDs, log entries, commands, results, events/effects and status record
 come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
 nonempty strings at construction/decoding. The actor checks explicit request
 keys for a nonblank client ID and a canonical decimal request ID. The CLI requires
-explicit identity overrides and does not persist a session identity or
-automatically follow redirects. Wire-level stable request keys and the replicated
+explicit identity overrides and does not persist a session identity yet; it follows
+leader hints under one deadline. Wire-level stable request keys and the replicated
 application cache provide retry deduplication independently of CLI ergonomics.
 Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally
 use empty struct variants to encode empty JSON objects. Strlen accepts strlen but
