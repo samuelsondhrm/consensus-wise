@@ -1,8 +1,9 @@
+mod log_page;
+
 use crate::{
     codec::{
         HEADER_BYTES, MAX_FRAME_BYTES, WIRE_VERSION, decode_request_with_limit,
-        decode_response_with_limit, encode_request_with_limit, encode_response_with_limit,
-        payload_length,
+        decode_response_with_limit, encode_request_with_limit, payload_length,
     },
     protocol::{RequestEnvelope, Response, ResponseEnvelope},
 };
@@ -172,8 +173,8 @@ where
     let id = request.id.clone();
     let response = handler(request, peer, deadline).await;
     check_deadline(deadline)?;
-    let frame = encode_response_with_limit(
-        &ResponseEnvelope {
+    let frame = log_page::encode(
+        ResponseEnvelope {
             version: WIRE_VERSION,
             id,
             response,

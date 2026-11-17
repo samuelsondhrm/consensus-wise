@@ -5,8 +5,8 @@ use raft_transport::{
     tcp::{ListenerOptions, serve},
 };
 use raft_types::{
-    ClientCommand, ClientResult, ClientSuccess, Operation, OperationResult, RequestKey,
-    TransportError,
+    ClientCommand, ClientResult, ClientSuccess, ErrorCode, LogEntry, LogIndex, LogPayload, LogView,
+    LogViewEntry, Operation, OperationResult, Outcome, RequestKey, Term, TransportError,
 };
 use std::{
     sync::Arc,
@@ -21,6 +21,130 @@ use tokio::{
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 const WAIT: Duration = Duration::from_secs(3);
+
+fn log_entry(index: u64) -> LogViewEntry {
+    LogViewEntry {
+        entry: LogEntry {
+            index: LogIndex(index),
+            term: Term(1),
+            payload: LogPayload::Client {
+                key: RequestKey {
+                    client_id: "client".into(),
+                    request_id: index.to_string(),
+                },
+                command: ClientCommand::Single(Operation::Set {
+                    key: "k".into(),
+                    value: "\\\"é".repeat(40),
+                }),
+            },
+        },
+        committed: index <= 3,
+    }
+}
+
+fn log_response(entries: Vec<LogViewEntry>, next_from: Option<LogIndex>) -> Response {
+    Response::Ok {
+        result: ResponseResult::Client(ClientSuccess::Log(Box::new(LogView {
+            term: Term(1),
+            leader_id: None,
+            commit_index: LogIndex(3),
+            last_applied: LogIndex(3),
+            snapshot_meta: None,
+            entries,
+            next_from,
+        }))),
+    }
+}
+
+#[tokio::test]
+async fn listener_pages_log_responses_by_the_full_encoded_envelope() -> TestResult {
+    let id = "log\\\"é".repeat(24);
+    let first = ResponseEnvelope {
+        version: WIRE_VERSION,
+        id: id.clone(),
+        response: log_response(vec![log_entry(1), log_entry(2)], Some(LogIndex(3))),
+    };
+    let last = ResponseEnvelope {
+        version: WIRE_VERSION,
+        id: id.clone(),
+        response: log_response(vec![log_entry(3), log_entry(4)], None),
+    };
+    let max_frame_bytes = encode_response(&first)?
+        .len()
+        .max(encode_response(&last)?.len())
+        - 4;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let server = tokio::spawn(serve(
+        listener,
+        ListenerOptions {
+            max_frame_bytes,
+            ..options()
+        },
+        |envelope, _, _| async move {
+            let Request::RequestLog { from_index, .. } = envelope.request else {
+                return pong();
+            };
+            let first_index = from_index.map_or(1, |index| index.0);
+            log_response((first_index..=4).map(log_entry).collect(), None)
+        },
+    ));
+    let mut request = RequestEnvelope {
+        version: WIRE_VERSION,
+        id: id.clone(),
+        request: Request::RequestLog {
+            from_index: None,
+            limit: None,
+        },
+    };
+    let deadline = Instant::now() + WAIT;
+    assert_eq!(
+        send_async(&address, &request, deadline, max_frame_bytes).await?,
+        first
+    );
+    request.request = Request::RequestLog {
+        from_index: Some(LogIndex(3)),
+        limit: None,
+    };
+    assert_eq!(
+        send_async(&address, &request, deadline, max_frame_bytes).await?,
+        last
+    );
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn listener_returns_a_correlated_error_if_one_log_entry_cannot_fit() -> TestResult {
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?.to_string();
+    let max_frame_bytes = 220;
+    let server = tokio::spawn(serve(
+        listener,
+        ListenerOptions {
+            max_frame_bytes,
+            ..options()
+        },
+        |_, _, _| async { log_response(vec![log_entry(1)], None) },
+    ));
+    let request = RequestEnvelope {
+        version: WIRE_VERSION,
+        id: "oversized-log".into(),
+        request: Request::RequestLog {
+            from_index: None,
+            limit: None,
+        },
+    };
+    let reply = send_async(&address, &request, Instant::now() + WAIT, max_frame_bytes).await?;
+    assert_eq!(reply.id, request.id);
+    assert!(matches!(
+        reply.response,
+        Response::Error { error }
+            if error.code == ErrorCode::FrameTooLarge && error.outcome == Outcome::NotSubmitted
+    ));
+    server.abort();
+    Ok(())
+}
 
 fn request(id: &str) -> RequestEnvelope {
     RequestEnvelope {
