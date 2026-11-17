@@ -65,7 +65,7 @@ cluster:
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json
-cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 --client-id cli-a --request-id 1 execute set example value
+cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 execute set example value
 ```
 
 The server locks its data directory, recovers the on-disk Raft state, then
@@ -75,9 +75,11 @@ resets. Followers reply with `not_leader`. Leaders replicate and apply writes an
 transactions. Standalone reads and diagnostics await read authority; membership
 requests also require their staging and reconfiguration lifecycle.
 
-The CLI requires an explicit request identity. It follows `not_leader` hints with the
-same request key, within 5 attempts and one total deadline. Reuse the same
-client/request ID only for an identical retry; a new operation needs a new request ID.
+The CLI takes its request key from a locked session file (`--session`, default
+`.raft-cli-session.json`) and prints it to stderr. It follows `not_leader` hints with
+the same request key, within 5 attempts and one total deadline. To retry an uncertain
+request, pass the printed `--client-id` and `--request-id`; never reuse them for a
+different operation. Concurrent clients need separate session files.
 
 ```sh
 cargo run -p raft-server --locked -- --config configs/node.example.json --check-config

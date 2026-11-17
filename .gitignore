@@ -3,3 +3,4 @@
 /.cargo-home/
 *.log
 .env
+.raft-cli-session.json

@@ -41,8 +41,8 @@ or KV dependency. There is no Raft library dependency.
 All shared IDs, log entries, commands, results, events/effects and status records
 come from raft-types. Numeric IDs are transparent u64 newtypes. NodeId validates
 nonempty strings at construction/decoding. The actor checks explicit request
-keys for a nonblank client ID and a canonical decimal request ID. The CLI requires
-explicit identity overrides and does not persist a session identity yet; it follows
+keys for a nonblank client ID and a canonical decimal request ID. The CLI allocates
+keys from a locked session file, accepts explicit overrides for retries, and follows
 leader hints under one deadline. Wire-level stable request keys and the replicated
 application cache provide retry deduplication independently of CLI ergonomics.
 Operation::Ping {}, OperationResult::Pong {} and OperationResult::Ok {} intentionally

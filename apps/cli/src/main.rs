@@ -1,9 +1,10 @@
 use std::{
     collections::VecDeque,
-    fs,
-    path::PathBuf,
+    fs::{self, OpenOptions},
+    io::{self, Read, Seek},
+    path::{Path, PathBuf},
     process::ExitCode,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use clap::{Parser, Subcommand};
@@ -12,7 +13,7 @@ use raft_types::{
     ClientCommand, ClientResult, ClientSuccess, LogIndex, NodeId, Operation, OperationResult,
     RequestKey,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// Total sends across seeds and redirects for one request.
 const MAX_ATTEMPTS: usize = 5;
@@ -32,6 +33,9 @@ struct Args {
     /// Request sequence number to reuse when retrying an uncertain request.
     #[arg(long, requires = "client_id")]
     request_id: Option<u64>,
+    /// File holding this client's identity and next request ID; created on first use.
+    #[arg(long, default_value = ".raft-cli-session.json", value_name = "PATH")]
+    session: PathBuf,
     #[command(subcommand)]
     command: Command,
 }
@@ -129,17 +133,19 @@ impl From<OperationArgs> for Operation {
 
 impl Args {
     fn request_key(&self) -> Result<RequestKey, String> {
-        // shortcut: identity comes only from overrides, allocate it from the session file once that exists.
-        match (&self.client_id, self.request_id) {
-            (Some(client_id), Some(request_id)) => Ok(RequestKey {
+        if let (Some(client_id), Some(request_id)) = (&self.client_id, self.request_id) {
+            return Ok(RequestKey {
                 client_id: client_id.clone(),
                 request_id: request_id.to_string(),
-            }),
-            _ => Err(
-                "session identity allocation is not implemented; pass --client-id and --request-id"
-                    .into(),
-            ),
+            });
         }
+        let key = allocate(&self.session)
+            .map_err(|error| format!("session {}: {error}", self.session.display()))?;
+        eprintln!(
+            "request key: --client-id {} --request-id {}",
+            key.client_id, key.request_id
+        );
+        Ok(key)
     }
 
     fn request(&self) -> Result<Request, String> {
@@ -217,6 +223,57 @@ impl Args {
         }
         last
     }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Session {
+    client_id: String,
+    next_request_id: u64,
+}
+
+/// Takes the next request ID under an exclusive lock and persists the increment before
+/// returning, so no ID is handed out twice even if the request is never sent.
+fn allocate(path: &Path) -> io::Result<RequestKey> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    let mut session = if text.is_empty() {
+        Session {
+            client_id: new_client_id(),
+            next_request_id: 1,
+        }
+    } else {
+        serde_json::from_str(&text)?
+    };
+    if session.client_id.trim().is_empty() {
+        return Err(io::Error::other("client_id is blank"));
+    }
+    let request_id = session.next_request_id;
+    session.next_request_id = request_id
+        .checked_add(1)
+        .ok_or_else(|| io::Error::other("request IDs exhausted"))?;
+    file.set_len(0)?;
+    file.rewind()?;
+    serde_json::to_writer(&mut file, &session)?;
+    file.sync_all()?;
+    Ok(RequestKey {
+        client_id: session.client_id,
+        request_id: request_id.to_string(),
+    })
+}
+
+fn new_client_id() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos());
+    format!("cli-{}-{nanos}", std::process::id())
 }
 
 fn read_transaction(path: &PathBuf) -> Result<Vec<Operation>, String> {
@@ -388,10 +445,101 @@ mod tests {
         assert!(Args::try_parse_from(["raft-cli", "execute", "ping"]).is_err());
     }
 
+    struct TempSession(PathBuf);
+
+    impl TempSession {
+        fn new(name: &str) -> Self {
+            Self(std::env::temp_dir().join(format!("raft-cli-{name}-{}.json", std::process::id())))
+        }
+
+        fn arg(&self) -> String {
+            self.0.display().to_string()
+        }
+    }
+
+    impl Drop for TempSession {
+        fn drop(&mut self) {
+            fs::remove_file(&self.0).ok();
+        }
+    }
+
     #[test]
-    fn mutating_requests_need_an_identity() -> TestResult {
-        assert!(parse(&["execute", "ping"])?.request().is_err());
-        assert!(parse(&["member", "remove", "n1"])?.request().is_err());
+    fn session_allocates_increasing_ids_for_one_client() -> TestResult {
+        let session = TempSession::new("increasing");
+        let keys = (0..3)
+            .map(|_| allocate(&session.0))
+            .collect::<io::Result<Vec<_>>>()?;
+        let ids = keys
+            .iter()
+            .map(|key| key.request_id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["1", "2", "3"]);
+        let client = keys.first().map(|key| &key.client_id);
+        assert!(keys.iter().all(|key| Some(&key.client_id) == client));
+        let stored: Session = serde_json::from_str(&fs::read_to_string(&session.0)?)?;
+        assert_eq!(stored.next_request_id, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn separate_sessions_get_distinct_clients() -> TestResult {
+        let (first, second) = (TempSession::new("first"), TempSession::new("second"));
+        assert_ne!(
+            allocate(&first.0)?.client_id,
+            allocate(&second.0)?.client_id
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_allocation_never_reuses_an_id() -> TestResult {
+        let session = TempSession::new("concurrent");
+        let workers = (0..4)
+            .map(|_| {
+                let path = session.0.clone();
+                std::thread::spawn(move || {
+                    (0..25)
+                        .map(|_| allocate(&path).map(|key| key.request_id))
+                        .collect::<io::Result<Vec<_>>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut ids = vec![];
+        for worker in workers {
+            ids.extend(worker.join().map_err(|_| "allocation thread panicked")??);
+        }
+        let mut numbers = ids
+            .iter()
+            .map(|id| id.parse())
+            .collect::<Result<Vec<u64>, _>>()?;
+        numbers.sort_unstable();
+        assert_eq!(numbers, (1..=100).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    #[test]
+    fn corrupt_or_blank_session_is_rejected_unchanged() -> TestResult {
+        let session = TempSession::new("corrupt");
+        for text in ["not json", r#"{"client_id":" ","next_request_id":1}"#] {
+            fs::write(&session.0, text)?;
+            assert!(allocate(&session.0).is_err());
+            assert_eq!(fs::read_to_string(&session.0)?, text);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn requests_take_identity_from_session_unless_overridden() -> TestResult {
+        let session = TempSession::new("requests");
+        let request = parse(&["--session", &session.arg(), "member", "remove", "n1"])?.request()?;
+        let Request::RemoveMember { key, .. } = request else {
+            return Err("unexpected request".into());
+        };
+        assert_eq!(key.request_id, "1");
+
+        let unused = TempSession::new("unused");
+        with_identity(&["--session", &unused.arg(), "execute", "ping"])?.request()?;
+        assert!(!unused.0.exists());
         Ok(())
     }
 
