@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand};
 use raft_transport::protocol::{Request, RequestEnvelope, Response, ResponseResult};
 use raft_types::{
     ClientCommand, ClientResult, ClientSuccess, LogIndex, NodeId, Operation, OperationResult,
-    RequestKey,
+    Outcome, RequestKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -341,12 +341,43 @@ fn report(response: Response) -> ExitCode {
     }
 }
 
+/// A request that may have been proposed can be resumed only with its original key.
+fn retry_hint(request: &Request) -> Option<String> {
+    match request {
+        Request::Execute { key, .. }
+        | Request::AddMember { key, .. }
+        | Request::RemoveMember { key, .. } => Some(format!(
+            "outcome unknown; retry with --client-id {} --request-id {}",
+            key.client_id, key.request_id
+        )),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
-    match args.request().and_then(|request| args.send(request)) {
-        Ok(response) => report(response),
+    let request = match args.request() {
+        Ok(request) => request,
         Err(message) => {
             eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let hint = retry_hint(&request);
+    match args.send(request) {
+        Ok(response) => {
+            if let (Response::Error { error }, Some(hint)) = (&response, &hint)
+                && error.outcome == Outcome::Unknown
+            {
+                eprintln!("{hint}");
+            }
+            report(response)
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            if let Some(hint) = hint {
+                eprintln!("{hint}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -540,6 +571,17 @@ mod tests {
         let unused = TempSession::new("unused");
         with_identity(&["--session", &unused.arg(), "execute", "ping"])?.request()?;
         assert!(!unused.0.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_hint_names_the_original_key_only_for_keyed_requests() -> TestResult {
+        let keyed = with_identity(&["execute", "append", "k", "v"])?.request()?;
+        assert_eq!(
+            retry_hint(&keyed).as_deref(),
+            Some("outcome unknown; retry with --client-id c --request-id 7")
+        );
+        assert_eq!(retry_hint(&parse(&["cluster-status"])?.request()?), None);
         Ok(())
     }
 
