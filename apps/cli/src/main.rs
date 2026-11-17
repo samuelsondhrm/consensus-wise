@@ -906,7 +906,7 @@ mod redirect_tests {
 
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert!(requests(&unused_seen).is_empty());
+        assert_eq!(requests(&unused_seen), []);
         Ok(())
     }
 }
