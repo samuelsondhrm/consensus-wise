@@ -226,9 +226,9 @@ Pure functions; term handling and effect plumbing stay in the core facade.
 - Clients: once the no-op is durable, writes and transactions become one `Client`
   entry and a waiter keyed by index + term. `Applied` answers it with the result, or
   `unavailable`/`unknown` when another term's entry won that index. Standalone reads,
-  `request_log` and `cluster_status` require read authority; membership also requires
-  staged catch-up and serialized reconfiguration. Those requests return
-  `unavailable`. `ClientExpired` drops the waiter, never the entry.
+  `request_log` and `cluster_status` now receive core read authority, but runtime
+  execution of `ServeRead` is pending. Membership also requires staged catch-up
+  and serialized reconfiguration. `ClientExpired` drops the waiter, never the entry.
 - Runtime: `ApplyCommitted` applies each entry to the KV state machine in order and
   returns one `Applied`; an apply error stops the node.
 - Compacted peers receive no replication batch because snapshot catch-up is

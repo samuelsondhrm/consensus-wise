@@ -85,8 +85,10 @@ Core then supplies the timer delay and generation through ArmTimer.
 
 Follower client requests yield NotLeader with a nullable leader hint. Leaders
 propose writes and transactions after their no-op is durable and reply after
-current-term quorum commitment and local application. Standalone reads,
-diagnostics and membership requests return Unavailable. WAL persistence failures
+current-term quorum commitment and local application. Core confirms a fresh
+quorum for standalone reads and diagnostics, then emits `ServeRead` with the
+commit index; the runtime still rejects that effect. Membership requests return
+Unavailable. WAL persistence failures
 stop the node; recoverable snapshot validation errors do not. A stopped core
 produces no further effects. Local status() is an inspection API, not a public
 read-authority bypass.

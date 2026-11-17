@@ -28,7 +28,7 @@ The intended system follows these specifications:
 The current implementation provides shared contracts, persistence-gated election
 transitions, durable log replication and committed writes/transactions, complete
 retry-result caching, deterministic simulation, memory/file WAL and snapshot
-storage, and a TCP actor runtime. Read authority, membership changes, snapshot
+storage, and a TCP actor runtime. Runtime read serving, membership changes, snapshot
 transfer/execution and deployment remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
@@ -72,7 +72,8 @@ The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
 resets. Followers reply with `not_leader`. Leaders replicate and apply writes and
-transactions. Standalone reads and diagnostics await read authority; membership
+transactions. Core authorizes standalone reads and diagnostics; runtime serving
+of those requests is pending. Membership
 requests also require their staging and reconfiguration lifecycle.
 
 The CLI takes its request key from a locked session file (`--session`, default

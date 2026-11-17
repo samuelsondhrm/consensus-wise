@@ -51,13 +51,35 @@ boundaries and unavailable behavior are described in [architecture](architecture
   Membership changes require their own serialized staging and reconfiguration
   lifecycle; the read barrier alone is not sufficient.
 
+## Read and request-log handoff
+
+- Core admits `ping`, `get`, `strln`, `request_log`, and `cluster_status` only after
+  the leader has committed an entry in its current term. Each request gets a new
+  `read_context` on an empty AppendEntries round. A quorum of distinct voters in
+  the same effective configuration must echo that context in the current term.
+  An old heartbeat or another request's context cannot confirm the round.
+- On quorum confirmation, core emits
+  `ServeRead { local_token, read_index, request }` with its current commit index.
+  The runtime waits until KV has applied through `read_index` before answering a
+  KV query. It serves diagnostics from the actor after this effect, using
+  `RaftCore::status()` for `cluster_status` and
+  `RaftCore::log_view(from_index, limit)` for `request_log`.
+- A term, leadership, or effective-configuration change cancels pending reads;
+  `ClientExpired` removes its waiter. Core handles one quorum round at a time and
+  queues later reads. A failed quorum cannot return a successful read.
+- `log_view` includes snapshot metadata and only retained entries after the
+  boundary. It labels entries using the current `commit_index`, and `next_from`
+  is the first retained entry after the page. The runtime chooses a finite page
+  and trims it to the encoded TCP frame limit; it never invents compacted entries.
+
 ## Current implementation limits
 
 The heartbeat interval is fixed at 200 ms in core; the runtime heartbeat config
 field does not currently alter it. Election timeout selection uses the actor's
 configured range. Storage-side snapshots exist, but core/runtime snapshot execution
-is incomplete. Network `ping`, `get`, `strln`, `request_log`, and `cluster_status`
-remain unavailable pending read authority. Membership changes are unavailable
+is incomplete. Core read authority is available, but the runtime still rejects
+`ServeRead`, so network `ping`, `get`, `strln`, `request_log`, and `cluster_status`
+remain unavailable until runtime wiring. Membership changes are unavailable
 pending staging and reconfiguration. These limitations do not change the durable
 write and transaction path.
 
