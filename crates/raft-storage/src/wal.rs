@@ -197,21 +197,20 @@ impl WalState {
                 return Err(invalid("vote changed within a term"));
             }
         }
-        let next_index = self
-            .last_index()
-            .0
-            .checked_add(1)
-            .ok_or_else(|| invalid("log index space is exhausted"))?;
+        if batch.truncate_from.is_none() && batch.entries.is_empty() {
+            return Ok(());
+        }
+        let last_index = self.last_index().0;
+        let next_index = last_index.checked_add(1);
         let start = match batch.truncate_from {
-            Some(from) if from <= self.base || from.0 > next_index => {
+            Some(from) if from <= self.base || next_index.is_some_and(|next| from.0 > next) => {
                 return Err(invalid(&format!(
                     "truncation from {} outside log ending at {}",
-                    from.0,
-                    next_index - 1
+                    from.0, last_index
                 )));
             }
             Some(from) => from.0,
-            None => next_index,
+            None => next_index.ok_or_else(|| invalid("log index space is exhausted"))?,
         };
         for (offset, entry) in batch.entries.iter().enumerate() {
             let expected = u64::try_from(offset)

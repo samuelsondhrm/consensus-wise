@@ -233,6 +233,71 @@ fn max_predecessor_boundary_remains_valid(storage: &mut impl Storage) -> TestRes
     Ok(())
 }
 
+fn max_index_allows_control_batches_and_truncation(storage: &mut impl Storage) -> TestResult {
+    storage.recover()?;
+    let (meta, bytes) = snapshot(u64::MAX - 1, 1)?;
+    storage.publish_snapshot(&meta, &bytes)?;
+    storage.persist(&batch(
+        1,
+        None,
+        vec![LogEntry {
+            index: LogIndex(u64::MAX),
+            term: Term(1),
+            payload: LogPayload::Noop,
+        }],
+    ))?;
+
+    let receipt = storage.persist(&vote(2, 2)?)?;
+    assert_eq!(receipt.durable_log_end, LogIndex(u64::MAX));
+    assert!(matches!(
+        storage.persist(&PersistBatch {
+            hard_state: Some(HardState {
+                current_term: Term(2),
+                voted_for: Some(NodeId::try_from("n2".to_owned())?),
+            }),
+            ..batch(3, None, Vec::new())
+        }),
+        Err(StorageError::InvalidBatch(_))
+    ));
+    storage.persist(&batch(4, None, Vec::new()))?;
+    assert!(matches!(
+        storage.persist(&batch(
+            5,
+            None,
+            vec![LogEntry {
+                index: LogIndex(u64::MAX),
+                term: Term(2),
+                payload: LogPayload::Noop,
+            }]
+        )),
+        Err(StorageError::InvalidBatch(_))
+    ));
+
+    storage.persist(&batch(
+        6,
+        Some(u64::MAX),
+        vec![LogEntry {
+            index: LogIndex(u64::MAX),
+            term: Term(2),
+            payload: LogPayload::Noop,
+        }],
+    ))?;
+    let replaced = storage.recover()?;
+    assert_eq!(indexes(&replaced), [(u64::MAX, 2)]);
+    assert_eq!(replaced.hard_state.current_term, Term(2));
+    assert_eq!(
+        replaced.hard_state.voted_for,
+        Some(NodeId::try_from("n1".to_owned())?)
+    );
+
+    let receipt = storage.persist(&batch(7, Some(u64::MAX), Vec::new()))?;
+    assert_eq!(receipt.durable_log_end, LogIndex(u64::MAX - 1));
+    let deleted = storage.recover()?;
+    assert_eq!(indexes(&deleted), []);
+    assert_eq!(deleted.hard_state.current_term, Term(2));
+    Ok(())
+}
+
 fn later_snapshot_supersedes_earlier(storage: &mut impl Storage) -> TestResult {
     seed(storage)?;
     for index in [2, 4] {
@@ -313,6 +378,7 @@ both_backends!(
     stale_snapshot_is_rejected,
     max_boundary_is_rejected_without_poisoning_storage,
     max_predecessor_boundary_remains_valid,
+    max_index_allows_control_batches_and_truncation,
     later_snapshot_supersedes_earlier,
     chunks_reassemble_published_bytes,
 );
