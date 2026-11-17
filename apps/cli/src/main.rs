@@ -10,8 +10,8 @@ use std::{
 use clap::{Parser, Subcommand};
 use raft_transport::protocol::{Request, RequestEnvelope, Response, ResponseResult};
 use raft_types::{
-    ClientCommand, ClientResult, ClientSuccess, LogIndex, NodeId, Operation, OperationResult,
-    RequestKey,
+    ClientCommand, ClientResult, ClientSuccess, ConfigurationChange, LogIndex, LogPayload, LogView,
+    NodeId, Operation, OperationResult, Outcome, RequestKey,
 };
 use serde::{Deserialize, Serialize};
 
@@ -293,6 +293,59 @@ fn render(result: &OperationResult) -> String {
     }
 }
 
+/// One header line, one line per retained entry, and a paging hint when more remain.
+fn render_log(view: &LogView) -> Vec<String> {
+    let leader = view.leader_id.as_ref().map_or("none", AsRef::as_ref);
+    let snapshot = view.snapshot_meta.as_ref().map_or_else(
+        || "none".to_owned(),
+        |meta| {
+            format!(
+                "through {} (term {})",
+                meta.last_included_index.0, meta.last_included_term.0
+            )
+        },
+    );
+    let mut lines = vec![format!(
+        "term {} leader {leader} commit {} applied {} snapshot {snapshot}",
+        view.term.0, view.commit_index.0, view.last_applied.0
+    )];
+    for logged in &view.entries {
+        let state = if logged.committed {
+            "committed"
+        } else {
+            "uncommitted"
+        };
+        let payload = match &logged.entry.payload {
+            LogPayload::Noop => "noop".to_owned(),
+            LogPayload::Client { key, command } => format!(
+                "{}:{} {}",
+                key.client_id,
+                key.request_id,
+                serde_json::to_string(command).unwrap_or_else(|error| format!("<{error}>"))
+            ),
+            LogPayload::ConfigChange { key, change, .. } => {
+                let change = match change {
+                    ConfigurationChange::Add { member } => {
+                        format!("add {} {}", member.node_id.as_ref(), member.address)
+                    }
+                    ConfigurationChange::Remove { node_id } => {
+                        format!("remove {}", node_id.as_ref())
+                    }
+                };
+                format!("{}:{} {change}", key.client_id, key.request_id)
+            }
+        };
+        lines.push(format!(
+            "{} t{} {state} {payload}",
+            logged.entry.index.0, logged.entry.term.0
+        ));
+    }
+    if let Some(next) = view.next_from {
+        lines.push(format!("more: --from {}", next.0));
+    }
+    lines
+}
+
 fn report(response: Response) -> ExitCode {
     match response {
         Response::Ok {
@@ -304,6 +357,14 @@ fn report(response: Response) -> ExitCode {
             };
             for result in results {
                 println!("{}", render(result));
+            }
+            ExitCode::SUCCESS
+        }
+        Response::Ok {
+            result: ResponseResult::Client(ClientSuccess::Log(view)),
+        } => {
+            for line in render_log(&view) {
+                println!("{line}");
             }
             ExitCode::SUCCESS
         }
@@ -341,12 +402,43 @@ fn report(response: Response) -> ExitCode {
     }
 }
 
+/// A request that may have been proposed can be resumed only with its original key.
+fn retry_hint(request: &Request) -> Option<String> {
+    match request {
+        Request::Execute { key, .. }
+        | Request::AddMember { key, .. }
+        | Request::RemoveMember { key, .. } => Some(format!(
+            "outcome unknown; retry with --client-id {} --request-id {}",
+            key.client_id, key.request_id
+        )),
+        _ => None,
+    }
+}
+
 fn main() -> ExitCode {
     let args = Args::parse();
-    match args.request().and_then(|request| args.send(request)) {
-        Ok(response) => report(response),
+    let request = match args.request() {
+        Ok(request) => request,
         Err(message) => {
             eprintln!("error: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let hint = retry_hint(&request);
+    match args.send(request) {
+        Ok(response) => {
+            if let (Response::Error { error }, Some(hint)) = (&response, &hint)
+                && error.outcome == Outcome::Unknown
+            {
+                eprintln!("{hint}");
+            }
+            report(response)
+        }
+        Err(message) => {
+            eprintln!("error: {message}");
+            if let Some(hint) = hint {
+                eprintln!("{hint}");
+            }
             ExitCode::FAILURE
         }
     }
@@ -540,6 +632,105 @@ mod tests {
         let unused = TempSession::new("unused");
         with_identity(&["--session", &unused.arg(), "execute", "ping"])?.request()?;
         assert!(!unused.0.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_hint_names_the_original_key_only_for_keyed_requests() -> TestResult {
+        let keyed = with_identity(&["execute", "append", "k", "v"])?.request()?;
+        assert_eq!(
+            retry_hint(&keyed).as_deref(),
+            Some("outcome unknown; retry with --client-id c --request-id 7")
+        );
+        assert_eq!(retry_hint(&parse(&["cluster-status"])?.request()?), None);
+        Ok(())
+    }
+
+    #[test]
+    fn request_log_lines_label_commitment_snapshot_and_paging() -> TestResult {
+        use raft_types::{Configuration, LogEntry, LogViewEntry, Member, SnapshotMeta, Term};
+        let node = |id: &str| NodeId::try_from(id.to_owned());
+        let entry = |index, committed, payload| LogViewEntry {
+            entry: LogEntry {
+                index: LogIndex(index),
+                term: Term(2),
+                payload,
+            },
+            committed,
+        };
+        let configuration = Configuration {
+            index: LogIndex(0),
+            voters: std::collections::BTreeMap::new(),
+        };
+        let view = LogView {
+            term: Term(2),
+            leader_id: Some(node("n1")?),
+            commit_index: LogIndex(4),
+            last_applied: LogIndex(4),
+            snapshot_meta: Some(SnapshotMeta {
+                format_version: 1,
+                snapshot_id: "s".into(),
+                last_included_index: LogIndex(2),
+                last_included_term: Term(1),
+                committed_configuration: configuration.clone(),
+                byte_len: 0,
+                sha256: String::new(),
+            }),
+            entries: vec![
+                entry(3, true, LogPayload::Noop),
+                entry(
+                    4,
+                    true,
+                    LogPayload::Client {
+                        key: key(),
+                        command: ClientCommand::Transaction(vec![
+                            Operation::Set {
+                                key: "a".into(),
+                                value: "1".into(),
+                            },
+                            Operation::Get { key: "a".into() },
+                        ]),
+                    },
+                ),
+                entry(
+                    5,
+                    false,
+                    LogPayload::ConfigChange {
+                        key: key(),
+                        change: ConfigurationChange::Add {
+                            member: Member {
+                                node_id: node("n5")?,
+                                address: "n5:7000".into(),
+                            },
+                        },
+                        resulting_configuration: configuration,
+                    },
+                ),
+            ],
+            next_from: Some(LogIndex(6)),
+        };
+        assert_eq!(
+            render_log(&view),
+            [
+                "term 2 leader n1 commit 4 applied 4 snapshot through 2 (term 1)",
+                "3 t2 committed noop",
+                r#"4 t2 committed c:7 {"transaction":[{"set":{"key":"a","value":"1"}},{"get":{"key":"a"}}]}"#,
+                "5 t2 uncommitted c:7 add n5 n5:7000",
+                "more: --from 6",
+            ]
+        );
+
+        let empty = LogView {
+            leader_id: None,
+            snapshot_meta: None,
+            entries: vec![],
+            next_from: None,
+            ..view
+        };
+        assert_eq!(
+            render_log(&empty),
+            ["term 2 leader none commit 4 applied 4 snapshot none"]
+        );
         Ok(())
     }
 
@@ -906,7 +1097,7 @@ mod redirect_tests {
 
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
-        assert_eq!(requests(&unused_seen), Vec::<Request>::new());
+        assert_eq!(requests(&unused_seen), []);
         Ok(())
     }
 }

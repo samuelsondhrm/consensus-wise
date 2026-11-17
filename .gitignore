@@ -4,3 +4,4 @@
 *.log
 .env
 .raft-cli-session.json
+__pycache__/

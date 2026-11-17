@@ -3,6 +3,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, Output},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -31,9 +32,13 @@ struct TempDir(PathBuf);
 
 impl TempDir {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        static NEXT_DIR: AtomicU64 = AtomicU64::new(0);
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("raft-server-config-{}-{stamp}", std::process::id()));
+        let sequence = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "raft-server-config-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         fs::create_dir(&path)?;
         Ok(Self(path))
     }

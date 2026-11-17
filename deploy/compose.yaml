@@ -1,0 +1,77 @@
+name: consensus-wise
+
+x-node: &node
+  image: consensus-wise:local
+  pull_policy: never
+  restart: "no"
+  entrypoint: ["raft-server", "--config", "/etc/raft/node.json"]
+  environment:
+    RAFT_LOG_FORMAT: "${RAFT_LOG_FORMAT:-json}"
+
+services:
+  node-1:
+    <<: *node
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    volumes:
+      - ./configs/node-1.json:/etc/raft/node.json:ro
+      - node-1-data:/data
+  node-2:
+    <<: *node
+    volumes:
+      - ./configs/node-2.json:/etc/raft/node.json:ro
+      - node-2-data:/data
+  node-3:
+    <<: *node
+    volumes:
+      - ./configs/node-3.json:/etc/raft/node.json:ro
+      - node-3-data:/data
+  node-4:
+    <<: *node
+    volumes:
+      - ./configs/node-4.json:/etc/raft/node.json:ro
+      - node-4-data:/data
+  client:
+    image: consensus-wise:local
+    pull_policy: never
+    profiles: [tools]
+    restart: "no"
+    working_dir: /sessions
+    entrypoint: ["raft-cli"]
+    command: ["--help"]
+    volumes:
+      - client-sessions:/sessions
+      - ../tests/fixtures:/fixtures:ro
+  portainer:
+    image: portainer/portainer-ce:lts
+    profiles: [dashboards]
+    restart: "no"
+    networks: [dashboards]
+    ports:
+      - "127.0.0.1:${PORTAINER_PORT:-9443}:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - portainer-data:/data
+  dozzle:
+    image: amir20/dozzle:v11.4.3
+    profiles: [dashboards]
+    restart: "no"
+    networks: [dashboards]
+    ports:
+      - "127.0.0.1:${DOZZLE_PORT:-8080}:8080"
+    environment:
+      DOZZLE_FILTER: "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+networks:
+  dashboards:
+
+volumes:
+  node-1-data:
+  node-2-data:
+  node-3-data:
+  node-4-data:
+  client-sessions:
+  portainer-data:
