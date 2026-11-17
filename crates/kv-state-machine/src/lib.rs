@@ -833,4 +833,74 @@ mod tests {
         }));
         Ok(())
     }
+
+    /// A follower restored from a snapshot at any index, then replaying the suffix,
+    /// returns the same results and ends in the same state as a full replay.
+    #[test]
+    fn snapshot_at_any_index_then_suffix_replay_matches_full_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let first_append = keyed_client("c", "1", ClientCommand::Single(append("k", "x")));
+        let transaction = keyed_client(
+            "c",
+            "3",
+            ClientCommand::Transaction(vec![
+                get("missing"),
+                append("u", "日本"),
+                strln("u"),
+                del("k"),
+                get("k"),
+                append("k", "🍣"),
+            ]),
+        );
+        let log = [
+            first_append.clone(),
+            keyed_client("c", "2", ClientCommand::Single(set("u", "héllo"))),
+            transaction.clone(),
+            first_append,
+            LogPayload::Noop,
+            transaction,
+            keyed_client("c", "4", ClientCommand::Single(get("u"))),
+            keyed_client("d", "1", ClientCommand::Single(append("k", "!"))),
+        ];
+
+        let mut full = KvStateMachine::default();
+        let expected = (1..)
+            .zip(&log)
+            .map(|(index, payload)| full.apply(LogIndex(index), payload))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            expected.get(3),
+            expected.first(),
+            "retried append is cached"
+        );
+        assert_eq!(
+            expected.get(5),
+            expected.get(2),
+            "retried transaction is cached"
+        );
+        assert_eq!(full.query(&get("k")), Ok(value("🍣!")));
+        assert_eq!(full.query(&get("u")), Ok(value("héllo日本")));
+        let final_state = full.export_snapshot()?;
+
+        for cut in 0..=log.len() {
+            let mut leader = KvStateMachine::default();
+            for (index, payload) in (1..).zip(log.iter().take(cut)) {
+                leader.apply(LogIndex(index), payload)?;
+            }
+            let mut follower = KvStateMachine::default();
+            follower.restore_snapshot(leader.export_snapshot()?)?;
+            let replayed = (1..)
+                .zip(&log)
+                .skip(cut)
+                .map(|(index, payload)| follower.apply(LogIndex(index), payload))
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(
+                replayed,
+                expected.get(cut..).unwrap_or_default(),
+                "cut {cut}"
+            );
+            assert_eq!(follower.export_snapshot()?, final_state, "cut {cut}");
+        }
+        Ok(())
+    }
 }
