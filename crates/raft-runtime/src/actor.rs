@@ -1,3 +1,4 @@
+mod apply_log;
 mod logs;
 #[cfg(test)]
 mod tests;
@@ -700,6 +701,7 @@ impl<C: EventCore> Actor<C> {
                             through_index: last.index,
                             results,
                         });
+                        apply_log::emit(self, &entries);
                         effects.extend(applied.into_iter().rev());
                     }
                 }
