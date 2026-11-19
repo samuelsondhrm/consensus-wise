@@ -319,6 +319,7 @@ fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult 
             if append.read_context.is_some_and(|next| next != context))));
     Ok(())
 }
+
 #[test]
 fn delayed_reply_from_old_read_context_cannot_serve_queued_read() -> TestResult {
     let mut core = core()?;
@@ -419,6 +420,7 @@ fn delayed_reply_from_old_read_context_cannot_serve_queued_read() -> TestResult 
     )));
     Ok(())
 }
+
 #[test]
 fn read_barrier_covers_commit_while_multiple_apply_batches_are_pending() -> TestResult {
     let mut core = core()?;
@@ -483,6 +485,7 @@ fn read_barrier_covers_commit_while_multiple_apply_batches_are_pending() -> Test
     )));
     Ok(())
 }
+
 #[test]
 #[expect(clippy::too_many_lines)]
 fn duplicate_read_reply_from_one_voter_counts_once() -> TestResult {
@@ -644,6 +647,81 @@ fn duplicate_read_reply_from_one_voter_counts_once() -> TestResult {
     )));
     Ok(())
 }
+
+#[test]
+fn expiring_active_read_starts_queued_round_with_new_context() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let read = |core: &mut RaftCore, token| {
+        core.step(RaftEvent::ClientReceived {
+            local_token: LocalToken(token),
+            key: RequestKey {
+                client_id: "reader".into(),
+                request_id: token.to_string(),
+            },
+            request: ClientRequest::ClusterStatus,
+            deadline: LogicalTime(10_000),
+        })
+    };
+    let first = read(&mut core, 51);
+    assert_eq!(read(&mut core, 52), []);
+    let rpc = first
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+        .ok_or("missing read probe")?;
+    let quorum = core.step(RaftEvent::RpcCompleted {
+        rpc_id: rpc.0,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation: rpc.1,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(rpc.2),
+        })),
+    });
+    assert!(
+        !quorum
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let context = |effects: &[Effect]| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendRpc {
+                message: RpcRequest::Append(append),
+                ..
+            } => append.read_context,
+            _ => None,
+        })
+    };
+    let old_context = rpc.2;
+    let next = core.step(RaftEvent::ClientExpired {
+        local_token: LocalToken(51),
+    });
+    let next_context = context(&next).ok_or("queued read did not start")?;
+    assert_ne!(old_context, next_context);
+    assert!(!next.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(51),
+            ..
+        }
+    )));
+    Ok(())
+}
+
 #[test]
 fn losing_leadership_releases_write_waiter_with_unknown_without_undoing_proposal() -> TestResult {
     let mut core = core()?;
@@ -715,9 +793,40 @@ fn higher_term_cancels_pending_read() -> TestResult {
             _ => None,
         })
         .ok_or("missing read heartbeat")?;
-    let cancelled = core.step(RaftEvent::RpcCompleted {
+    let held = core.step(RaftEvent::RpcCompleted {
         rpc_id,
         peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert!(
+        !held
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let (rpc_id, generation) = effects
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                ..
+            } if peer.as_ref() == "n3" => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+        .ok_or("missing n3 read probe")?;
+    let cancelled = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n3")?,
         sent_term: Term(1),
         generation,
         result: Ok(RpcResponse::Append(AppendResponse {

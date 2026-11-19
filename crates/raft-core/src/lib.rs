@@ -1335,3 +1335,132 @@ mod overflow_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod read_authority_tests {
+    use super::*;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn effective_configuration_change_cancels_a_quorum_ready_read() -> Result<(), String> {
+        let node = |id: &str| NodeId::try_from(id.to_owned()).map_err(|error| error.to_string());
+        let mut configuration = raft_types::Configuration {
+            index: LogIndex(0),
+            voters: ["n1", "n2", "n3"]
+                .into_iter()
+                .map(|id| Ok((node(id)?, format!("{id}:1"))))
+                .collect::<Result<_, String>>()?,
+        };
+        let mut core = RaftCore::new(
+            raft_types::RecoveredState {
+                hard_state: HardState::default(),
+                snapshot: None,
+                log: vec![],
+                initial_configuration: configuration.clone(),
+            },
+            CoreConfig {
+                node_id: node("n1")?,
+                election_timer: election::ElectionTimer {
+                    generation: TimerGeneration(1),
+                    deadline: LogicalTime(10),
+                },
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let leader = node("n1")?;
+        core.state.hard.current_term = Term(1);
+        core.state.role = Role::Leader;
+        core.state.leader = Some(leader);
+        core.state.leader_ready = true;
+        core.state
+            .log
+            .append(&[raft_types::LogEntry {
+                index: LogIndex(1),
+                term: Term(1),
+                payload: raft_types::LogPayload::Noop,
+            }])
+            .map_err(|error| error.to_string())?;
+        core.state.commit_index = LogIndex(1);
+        core.state.durable_end = LogIndex(1);
+        core.state.apply_requested = LogIndex(1);
+
+        let read = core.step(RaftEvent::ClientReceived {
+            local_token: LocalToken(70),
+            key: RequestKey {
+                client_id: "reader".into(),
+                request_id: "70".into(),
+            },
+            request: ClientRequest::ClusterStatus,
+            deadline: LogicalTime(10_000),
+        });
+        let (rpc_id, generation, context) = read
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRpc {
+                    rpc_id,
+                    generation,
+                    peer,
+                    message: RpcRequest::Append(append),
+                    ..
+                } if peer.as_ref() == "n2" => Some((*rpc_id, *generation, append.read_context?)),
+                _ => None,
+            })
+            .ok_or("missing read probe")?;
+        let pending_apply = core.step(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node("n2")?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(0),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: Some(context),
+            })),
+        });
+        assert!(
+            !pending_apply
+                .iter()
+                .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+        );
+
+        configuration.index = LogIndex(2);
+        configuration.voters.insert(node("n4")?, "n4:1".into());
+        core.state
+            .log
+            .append(&[raft_types::LogEntry {
+                index: LogIndex(2),
+                term: Term(1),
+                payload: raft_types::LogPayload::ConfigChange {
+                    key: RequestKey {
+                        client_id: "admin".into(),
+                        request_id: "1".into(),
+                    },
+                    change: raft_types::ConfigurationChange::Add {
+                        member: raft_types::Member {
+                            node_id: node("n4")?,
+                            address: "n4:1".into(),
+                        },
+                    },
+                    resulting_configuration: configuration,
+                },
+            }])
+            .map_err(|error| error.to_string())?;
+        let cancelled = core.step(RaftEvent::ClientExpired {
+            local_token: LocalToken(999),
+        });
+        assert!(cancelled.iter().any(|effect| matches!(effect,
+            Effect::ReplyClient {
+                local_token: LocalToken(70),
+                response: ClientResponse::Error(error),
+            } if error.outcome == Outcome::NotSubmitted)));
+        assert!(
+            !cancelled
+                .iter()
+                .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+        );
+        Ok(())
+    }
+}
