@@ -204,6 +204,201 @@ fn stop_all(servers: &mut [Server]) -> TestResult {
     Ok(())
 }
 
+fn wait_applied(fixture: &Fixture, key: &RequestKey, deadline: Instant) -> TestResult {
+    while Instant::now() < deadline {
+        let applied = fs::read_to_string(&fixture.log)?
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|record| record.get("event").and_then(Value::as_str) == Some("entries_applied"))
+            .flat_map(|record| {
+                record
+                    .get("entries")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .any(|entry| entry.get("request_key") == Some(&json!(key)));
+        if applied {
+            return Ok(());
+        }
+        thread::sleep(RETRY);
+    }
+    Err(format!(
+        "{} did not apply request {key:?} before deadline",
+        fixture.id
+    )
+    .into())
+}
+
+fn recovered_log(fixture: &Fixture) -> TestResult<Vec<raft_types::LogEntry>> {
+    use raft_runtime::config::NodeConfig;
+    use raft_storage::{FileStorage, Storage};
+
+    let config = NodeConfig::load(&fixture.config)?;
+    let mut storage = FileStorage::open(
+        &fixture.data,
+        config.cluster_id,
+        config.node_id,
+        config.initial_configuration,
+    );
+    Ok(storage.recover()?.log)
+}
+
+fn append_index(log: &[raft_types::LogEntry], value: &str) -> Option<LogIndex> {
+    log.iter()
+        .find(|entry| {
+            matches!(
+                &entry.payload,
+                raft_types::LogPayload::Client {
+                    command: ClientCommand::Single(Operation::Append { value: actual, .. }),
+                    ..
+                } if actual == value
+            )
+        })
+        .map(|entry| entry.index)
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the regression verifies disk recovery across a complete process failover"
+)]
+fn minority_wal_conflict_is_replaced_and_removed_after_restart() -> TestResult {
+    let root = TempDir::new()?;
+    let nodes = fixtures(&root)?;
+    let mut servers: Vec<_> = nodes.iter().map(Server::start).collect::<TestResult<_>>()?;
+    let prefix_key = RequestKey {
+        client_id: "recovery-client".into(),
+        request_id: "1".into(),
+    };
+    let prefix = request(
+        "recovery-prefix",
+        exec(
+            prefix_key,
+            Operation::Append {
+                key: "recovery".into(),
+                value: "committed-prefix".into(),
+            },
+        ),
+    );
+    let (leader, committed_prefix_result) =
+        wait_execution(&nodes, &prefix, Instant::now() + ELECTION)?;
+    let old_fixture = nodes
+        .get(leader)
+        .ok_or("leader fixture index is outside the cluster")?;
+    assert!(
+        matches!(committed_prefix_result, ClientResult::Single(_)),
+        "the prefix write was not acknowledged as an executed mutation: {committed_prefix_result:?}"
+    );
+
+    // Isolate the original leader so no other replica can retain its uncommitted append.
+    for (index, server) in servers.iter_mut().enumerate() {
+        if index != leader {
+            server.kill()?;
+        }
+    }
+    let old_key = RequestKey {
+        client_id: "recovery-client".into(),
+        request_id: "2".into(),
+    };
+    let old_append = request(
+        "minority-append",
+        exec(
+            old_key,
+            Operation::Append {
+                key: "recovery".into(),
+                value: "discarded-minority-suffix".into(),
+            },
+        ),
+    );
+    let _ = exchange(
+        old_fixture.address,
+        &old_append,
+        Instant::now() + Duration::from_secs(2),
+    );
+    servers
+        .get_mut(leader)
+        .ok_or("leader process index is outside the cluster")?
+        .kill()?;
+    let old_log = recovered_log(old_fixture)?;
+    let prefix_index = append_index(&old_log, "committed-prefix").ok_or("lost committed prefix")?;
+    let old_suffix_index = append_index(&old_log, "discarded-minority-suffix")
+        .ok_or("minority suffix was not durable")?;
+    assert!(
+        prefix_index < old_suffix_index,
+        "minority suffix preceded committed prefix"
+    );
+
+    for (index, server) in servers.iter_mut().enumerate() {
+        if index != leader {
+            *server = Server::start(
+                nodes
+                    .get(index)
+                    .ok_or("peer index is outside the cluster")?,
+            )?;
+        }
+    }
+    let peers: Vec<_> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| *index != leader)
+        .map(|(_, node)| node.clone())
+        .collect();
+    let replacement_key = RequestKey {
+        client_id: "recovery-client".into(),
+        request_id: "3".into(),
+    };
+    let replacement = request(
+        "quorum-replacement",
+        exec(
+            replacement_key.clone(),
+            Operation::Append {
+                key: "recovery".into(),
+                value: "quorum-replacement".into(),
+            },
+        ),
+    );
+    wait_execution(&peers, &replacement, Instant::now() + ELECTION)?;
+
+    // Keep the restarted old node from campaigning while the healthy quorum replicates to it.
+    let mut config: Map<String, Value> = serde_json::from_slice(&fs::read(&old_fixture.config)?)?;
+    let timing = config
+        .get_mut("timing")
+        .and_then(Value::as_object_mut)
+        .ok_or("missing timing")?;
+    timing.insert("election_min_ms".into(), json!(30_000));
+    timing.insert("election_max_ms".into(), json!(31_000));
+    fs::write(&old_fixture.config, serde_json::to_vec(&config)?)?;
+    *servers
+        .get_mut(leader)
+        .ok_or("leader process index is outside the cluster")? = Server::start(old_fixture)?;
+    wait_applied(old_fixture, &replacement_key, Instant::now() + ELECTION)?;
+    servers
+        .get_mut(leader)
+        .ok_or("leader process index is outside the cluster")?
+        .kill()?;
+
+    let recovered = recovered_log(old_fixture)?;
+    let replayed_prefix =
+        append_index(&recovered, "committed-prefix").ok_or("replay lost committed prefix")?;
+    let replacement_index =
+        append_index(&recovered, "quorum-replacement").ok_or("replay lost quorum replacement")?;
+    assert_eq!(
+        replayed_prefix, prefix_index,
+        "committed prefix moved during repair"
+    );
+    assert!(
+        replacement_index > replayed_prefix,
+        "replacement did not follow committed prefix"
+    );
+    assert!(
+        append_index(&recovered, "discarded-minority-suffix").is_none(),
+        "replayed WAL retained the discarded minority suffix"
+    );
+    stop_all(&mut servers)?;
+    Ok(())
+}
+
 fn poll_vote_response(
     address: SocketAddr,
     req: &RequestEnvelope,
