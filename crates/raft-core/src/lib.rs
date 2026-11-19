@@ -108,6 +108,19 @@ impl RaftCore {
             return Vec::new();
         }
         let result = self.handle(event).and_then(|mut effects| {
+            if self.state.role != Role::Leader {
+                for waiter in std::mem::take(&mut self.state.clients).into_values() {
+                    effects.push(Effect::ReplyClient {
+                        local_token: waiter.token,
+                        response: ClientResponse::Error(ClientError {
+                            code: ErrorCode::Unavailable,
+                            message: "leadership changed before the request was applied".into(),
+                            retryable: true,
+                            outcome: Outcome::Unknown,
+                        }),
+                    });
+                }
+            }
             if self.state.read_rounds.values().any(|round| {
                 self.state.role != Role::Leader
                     || round.term != self.state.hard.current_term

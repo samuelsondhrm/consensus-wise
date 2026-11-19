@@ -311,6 +311,52 @@ fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult 
 }
 
 #[test]
+fn losing_leadership_releases_write_waiter_with_unknown_without_undoing_proposal() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let proposal = submit(
+        &mut core,
+        61,
+        RequestKey {
+            client_id: "writer".into(),
+            request_id: "61".into(),
+        },
+        set_command("v"),
+    );
+    assert!(
+        proposal
+            .iter()
+            .any(|effect| matches!(effect, Effect::Persist { .. }))
+    );
+    let effects = core.step(RaftEvent::RpcReceived {
+        rpc_id: RpcId(900),
+        from: node("n2")?,
+        message: RpcRequest::Append(AppendRequest {
+            term: Term(2),
+            leader_id: node("n2")?,
+            prev_log_index: LogIndex(1),
+            prev_log_term: Term(1),
+            entries: Vec::new(),
+            leader_commit: LogIndex(0),
+            read_context: None,
+        }),
+    });
+    assert!(effects.iter().any(|effect| matches!(effect,
+        Effect::ReplyClient {
+            local_token: LocalToken(61),
+            response: raft_types::ClientResponse::Error(error),
+        } if error.outcome == raft_types::Outcome::Unknown)));
+    assert!(matches!(
+        core.log_view(None, None)
+            .entries
+            .last()
+            .map(|entry| entry.entry.index),
+        Some(LogIndex(2))
+    ));
+    Ok(())
+}
+
+#[test]
 fn higher_term_cancels_pending_read() -> TestResult {
     let mut core = core()?;
     make_ready_leader(&mut core, 0)?;
