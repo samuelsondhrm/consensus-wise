@@ -35,6 +35,8 @@ use tokio::{
 };
 use wire::ReplyKind;
 
+const DEFAULT_LOG_PAGE_SIZE: u64 = 100;
+
 #[derive(Debug, thiserror::Error)]
 pub enum ActorError {
     #[error(transparent)]
@@ -158,6 +160,7 @@ trait EventCore {
     fn step(&mut self, event: RaftEvent) -> Vec<Effect>;
     fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError>;
     fn status(&self) -> Result<CoreStatus, LogError>;
+    fn log_view(&self, from_index: Option<LogIndex>, limit: Option<u64>) -> raft_types::LogView;
 }
 
 impl EventCore for RaftCore {
@@ -183,6 +186,10 @@ impl EventCore for RaftCore {
 
     fn status(&self) -> Result<CoreStatus, LogError> {
         self.status()
+    }
+
+    fn log_view(&self, from_index: Option<LogIndex>, limit: Option<u64>) -> raft_types::LogView {
+        self.log_view(from_index, limit)
     }
 }
 
@@ -762,6 +769,13 @@ impl<C: EventCore> Actor<C> {
                     .query(&op)
                     .map_err(|_| ActorError::UnsupportedEffect("KV query"))?;
                 ClientSuccess::Execution(ClientResult::Single(value))
+            }
+            ClientRequest::ClusterStatus => ClientSuccess::Status(Box::new(self.core.status()?)),
+            ClientRequest::RequestLog { from_index, limit } => {
+                let limit = limit
+                    .unwrap_or(DEFAULT_LOG_PAGE_SIZE)
+                    .min(DEFAULT_LOG_PAGE_SIZE);
+                ClientSuccess::Log(Box::new(self.core.log_view(from_index, Some(limit))))
             }
             _ => return Err(ActorError::UnsupportedEffect("ServeRead request")),
         };

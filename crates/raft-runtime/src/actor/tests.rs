@@ -70,6 +70,18 @@ impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
     fn status(&self) -> Result<CoreStatus, LogError> {
         Ok(self.status.clone())
     }
+
+    fn log_view(&self, _from_index: Option<LogIndex>, limit: Option<u64>) -> raft_types::LogView {
+        raft_types::LogView {
+            term: self.status.term,
+            leader_id: self.status.leader_hint.leader_id.clone(),
+            commit_index: self.status.commit_index,
+            last_applied: self.status.last_applied,
+            snapshot_meta: None,
+            entries: Vec::new(),
+            next_from: limit.map(LogIndex),
+        }
+    }
 }
 
 fn follower_status(config: &NodeConfig) -> CoreStatus {
@@ -903,6 +915,49 @@ async fn serve_read_applies_through_read_index_before_querying_kv() -> TestResul
         Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
             raft_types::ClientResult::Single(raft_types::OperationResult::Value(value))
         )) } if value == "v"
+    ));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_read_uses_core_status_and_bounds_log_pages() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let actor = actor(config, storage, |event| match event {
+        RaftEvent::ClientReceived {
+            local_token,
+            request: request @ ClientRequest::RequestLog { .. },
+            ..
+        }
+        | RaftEvent::ClientReceived {
+            local_token,
+            request: request @ ClientRequest::ClusterStatus,
+            ..
+        } => vec![Effect::ServeRead {
+            local_token,
+            read_index: LogIndex(0),
+            request,
+        }],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    assert!(matches!(
+        exchange(address, Request::ClusterStatus {}).await?,
+        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Status(status)) }
+            if status.role == Role::Follower
+    ));
+    assert!(matches!(
+        exchange(
+            address,
+            Request::RequestLog {
+                from_index: Some(LogIndex(3)),
+                limit: Some(1000),
+            }
+        )
+        .await?,
+        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Log(page)) }
+            if page.next_from == Some(LogIndex(100))
     ));
     server.abort();
     Ok(())
