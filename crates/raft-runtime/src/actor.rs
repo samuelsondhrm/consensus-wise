@@ -17,7 +17,7 @@ use raft_transport::{
 };
 use raft_types::{
     AppliedEntry, ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken,
-    LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest,
+    LogEntry, LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest,
     StorageError, Term, TimerGeneration, TimerKind, TransportError,
 };
 use serde_json::{Value, json};
@@ -688,22 +688,7 @@ impl<C: EventCore> Actor<C> {
                 } => self.arm_timer(kind, generation, delay, Instant::now())?,
                 Effect::StopNode { reason } => return Err(ActorError::Stopped(reason)),
                 Effect::ApplyCommitted { entries } => {
-                    let mut results = Vec::with_capacity(entries.len());
-                    for entry in &entries {
-                        let result = self.kv.apply(entry.index, &entry.payload)?;
-                        results.push(AppliedEntry {
-                            index: entry.index,
-                            result,
-                        });
-                    }
-                    if let Some(last) = entries.last() {
-                        let applied = self.core.step(RaftEvent::Applied {
-                            through_index: last.index,
-                            results,
-                        });
-                        apply_log::emit(self, &entries);
-                        effects.extend(applied.into_iter().rev());
-                    }
+                    effects.extend(self.apply_committed(&entries)?.into_iter().rev());
                 }
                 Effect::ServeRead { .. } => return Err(ActorError::UnsupportedEffect("ServeRead")),
                 Effect::CreateSnapshot { .. } => {
@@ -716,6 +701,26 @@ impl<C: EventCore> Actor<C> {
             }
         }
         Ok(())
+    }
+
+    fn apply_committed(&mut self, entries: &[LogEntry]) -> Result<Vec<Effect>, ActorError> {
+        let Some(last) = entries.last() else {
+            return Ok(vec![]);
+        };
+        let mut results = Vec::with_capacity(entries.len());
+        for entry in entries {
+            let result = self.kv.apply(entry.index, &entry.payload)?;
+            results.push(AppliedEntry {
+                index: entry.index,
+                result,
+            });
+        }
+        let applied = self.core.step(RaftEvent::Applied {
+            through_index: last.index,
+            results,
+        });
+        apply_log::emit(self, entries);
+        Ok(applied)
     }
 
     fn flush_storage(&mut self) -> Result<(), ActorError> {
