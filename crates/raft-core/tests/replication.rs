@@ -320,6 +320,106 @@ fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult 
     Ok(())
 }
 #[test]
+fn delayed_reply_from_old_read_context_cannot_serve_queued_read() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let read = |core: &mut RaftCore, token| {
+        core.step(RaftEvent::ClientReceived {
+            local_token: LocalToken(token),
+            key: RequestKey {
+                client_id: "reader".into(),
+                request_id: token.to_string(),
+            },
+            request: ClientRequest::ClusterStatus,
+            deadline: LogicalTime(10_000),
+        })
+    };
+    let first = read(&mut core, 11);
+    let queued = read(&mut core, 12);
+    assert_eq!(queued, []);
+    let rpc_to = |effects: &[Effect], target: &str| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == target => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+    };
+    let (old_rpc, old_generation, old_context) = rpc_to(&first, "n2").ok_or("missing n2")?;
+    let (finish_rpc, finish_generation, _) = rpc_to(&first, "n3").ok_or("missing n3")?;
+    let authority = core.step(RaftEvent::RpcCompleted {
+        rpc_id: finish_rpc,
+        peer: node("n3")?,
+        sent_term: Term(1),
+        generation: finish_generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(old_context),
+        })),
+    });
+    assert!(!authority.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(11),
+            ..
+        }
+    )));
+    let first_served = core.step(RaftEvent::Applied {
+        through_index: LogIndex(1),
+        results: applied_through(1),
+    });
+    assert!(first_served.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(11),
+            read_index: LogIndex(1),
+            ..
+        }
+    )));
+    let new_context = first_served
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                message: RpcRequest::Append(append),
+                ..
+            } => append.read_context,
+            _ => None,
+        })
+        .ok_or("missing next read context")?;
+    assert_ne!(new_context, old_context);
+
+    let delayed = core.step(RaftEvent::RpcCompleted {
+        rpc_id: old_rpc,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation: old_generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(old_context),
+        })),
+    });
+    assert!(!delayed.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(12),
+            ..
+        }
+    )));
+    Ok(())
+}
+#[test]
 fn read_barrier_covers_commit_while_multiple_apply_batches_are_pending() -> TestResult {
     let mut core = core()?;
     make_ready_leader(&mut core, 0)?;
@@ -378,6 +478,167 @@ fn read_barrier_covers_commit_while_multiple_apply_batches_are_pending() -> Test
         Effect::ServeRead {
             local_token: LocalToken(30),
             read_index: LogIndex(1),
+            ..
+        }
+    )));
+    Ok(())
+}
+#[test]
+#[expect(clippy::too_many_lines)]
+fn duplicate_read_reply_from_one_voter_counts_once() -> TestResult {
+    let configuration = Configuration {
+        index: LogIndex(0),
+        voters: ["n1", "n2", "n3", "n4", "n5"]
+            .iter()
+            .map(|id| Ok((node(id)?, format!("{id}:1"))))
+            .collect::<Result<_, raft_types::EmptyNodeId>>()?,
+    };
+    let mut core = RaftCore::new(
+        RecoveredState {
+            hard_state: HardState::default(),
+            snapshot: None,
+            log: vec![],
+            initial_configuration: configuration,
+        },
+        CoreConfig {
+            node_id: node("n1")?,
+            election_timer: ElectionTimer {
+                generation: TimerGeneration(1),
+                deadline: LogicalTime(10),
+            },
+        },
+    )?;
+    let campaign = core.step(RaftEvent::TimerFired {
+        kind: TimerKind::Election,
+        generation: TimerGeneration(1),
+        logical_time: LogicalTime(10),
+    });
+    let votes = core.step(persisted(&campaign, 0)?);
+    let vote_rpcs: Vec<_> = votes
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Vote(_),
+                ..
+            } if peer.as_ref() == "n2" || peer.as_ref() == "n3" => {
+                Some((*rpc_id, *generation, peer.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let mut became_leader = Vec::new();
+    for (rpc_id, generation, peer) in vote_rpcs {
+        became_leader = core.step(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Vote(VoteResponse {
+                term: Term(1),
+                vote_granted: true,
+            })),
+        });
+    }
+    let ready = core.step(persisted(&became_leader, 1)?);
+    for id in ["n2", "n3"] {
+        let (rpc_id, generation) = ready
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRpc {
+                    rpc_id,
+                    generation,
+                    peer,
+                    message: RpcRequest::Append(append),
+                    ..
+                } if peer.as_ref() == id && append.read_context.is_none() => {
+                    Some((*rpc_id, *generation))
+                }
+                _ => None,
+            })
+            .ok_or("missing noop replication")?;
+        let _ = core.step(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node(id)?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(1),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: None,
+            })),
+        });
+    }
+    let request = core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(40),
+        key: RequestKey {
+            client_id: "reader".into(),
+            request_id: "40".into(),
+        },
+        request: ClientRequest::ClusterStatus,
+        deadline: LogicalTime(10_000),
+    });
+    let find_rpc = |effects: &[Effect], id: &str| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == id => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+    };
+    let (rpc2, generation2, context) = find_rpc(&request, "n2").ok_or("missing n2")?;
+    let read_reply = |rpc_id, peer: &str| -> Result<RaftEvent, raft_types::EmptyNodeId> {
+        Ok(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node(peer)?,
+            sent_term: Term(1),
+            generation: generation2,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(0),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: Some(context),
+            })),
+        })
+    };
+    let first = core.step(read_reply(rpc2, "n2")?);
+    assert!(
+        !first
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let duplicate = core.step(read_reply(rpc2, "n2")?);
+    assert!(
+        !duplicate
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let (rpc3, _, _) = find_rpc(&request, "n3").ok_or("missing n3")?;
+    let authority = core.step(read_reply(rpc3, "n3")?);
+    assert!(
+        !authority
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let quorum = core.step(RaftEvent::Applied {
+        through_index: LogIndex(1),
+        results: applied_through(1),
+    });
+    assert!(quorum.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(40),
             ..
         }
     )));
