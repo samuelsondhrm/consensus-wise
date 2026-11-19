@@ -86,9 +86,9 @@ Core then supplies the timer delay and generation through ArmTimer.
 Follower client requests yield NotLeader with a nullable leader hint. Leaders
 propose writes and transactions after their no-op is durable and reply after
 current-term quorum commitment and local application. Core confirms a fresh
-quorum for standalone reads and diagnostics, then emits `ServeRead` with the
-commit index; the runtime still rejects that effect. Membership requests return
-Unavailable. WAL persistence failures
+quorum for standalone reads and diagnostics. It captures the commit index before
+probing and emits `ServeRead` once the quorum confirms and application reaches
+that index. Membership requests return Unavailable. WAL persistence failures
 stop the node; recoverable snapshot validation errors do not. A stopped core
 produces no further effects. Local status() is an inspection API, not a public
 read-authority bypass.
@@ -145,12 +145,13 @@ reports Busy before admission. Exhausting the actor's deferred-effect capacity
 reports a runtime error.
 
 The actor handles SelectElectionTimeout, Persist, SendRpc, ReplyRpc, ReplyClient,
-ArmTimer, ApplyCommitted, EmitEvent and StopNode. Apply runs serially and returns
-ordered AppliedEntry results to core; any apply failure terminates the actor
-without an Applied event or partial success reply. Each emitted apply batch has
+ArmTimer, ApplyCommitted, ServeRead, EmitEvent and StopNode. Apply runs serially
+and returns ordered AppliedEntry results to core. An apply failure terminates
+the actor without an Applied event or partial success reply. Each apply batch has
 one complete acknowledgment range. Core accepts these ranges in FIFO order and
-rejects partial, skipped, duplicate or out-of-order results. Read serving and
-snapshot effects are unsupported.
+rejects partial, skipped, duplicate or out-of-order results. The actor checks the
+applied boundary before serving a KV read or constructing a diagnostic response.
+Snapshot effects remain unsupported.
 
 ### Runtime logs and shutdown
 

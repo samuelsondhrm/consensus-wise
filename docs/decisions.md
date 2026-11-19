@@ -58,10 +58,10 @@ boundaries and unavailable behavior are described in [architecture](architecture
   `read_context` on an empty AppendEntries round. A quorum of distinct voters in
   the same effective configuration must echo that context in the current term.
   An old heartbeat or another request's context cannot confirm the round.
-- On quorum confirmation, core emits
-  `ServeRead { local_token, read_index, request }` with its current commit index.
-  The runtime waits until KV has applied through `read_index` before answering a
-  KV query. It serves diagnostics from the actor after this effect, using
+- Core captures `read_index` before sending probes. Once the quorum confirms and
+  local application reaches that index, core emits
+  `ServeRead { local_token, read_index, request }`. The actor checks that its KV
+  state has applied through the index before serving the request. Diagnostics use
   `RaftCore::status()` for `cluster_status` and
   `RaftCore::log_view(from_index, limit)` for `request_log`.
 - A term, leadership, or effective-configuration change cancels pending reads;
@@ -77,11 +77,8 @@ boundaries and unavailable behavior are described in [architecture](architecture
 The heartbeat interval is fixed at 200 ms in core; the runtime heartbeat config
 field does not currently alter it. Election timeout selection uses the actor's
 configured range. Storage-side snapshots exist, but core/runtime snapshot execution
-is incomplete. Core read authority is available, but the runtime still rejects
-`ServeRead`, so network `ping`, `get`, `strln`, `request_log`, and `cluster_status`
-remain unavailable until runtime wiring. Membership changes are unavailable
-pending staging and reconfiguration. These limitations do not change the durable
-write and transaction path.
+is incomplete. Membership changes are unavailable pending staging and
+reconfiguration.
 
 ## Course clarifications
 

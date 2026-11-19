@@ -70,7 +70,8 @@ actor handles timeout selection using the configured election range and feeds th
 selected delay, generation, and logical time back into core before arming the
 returned timer. The actor serially applies committed entries and returns ordered
 results to core before client replies. A failed apply batch stops the actor
-without reporting a partial success. Standalone read serving, membership
+without reporting a partial success. The actor serves standalone reads and
+diagnostics only after core confirms authority and application. Membership
 admission and runtime snapshot execution are unavailable.
 
 Keep these evidence levels distinct:
