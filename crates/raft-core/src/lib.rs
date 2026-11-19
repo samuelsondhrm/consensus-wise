@@ -143,7 +143,7 @@ impl RaftCore {
                         response: response.clone(),
                     });
                 }
-                for (local_token, _) in self.state.pending_reads.drain(..) {
+                for (local_token, _, _) in self.state.pending_reads.drain(..) {
                     effects.push(Effect::ReplyClient {
                         local_token,
                         response: response.clone(),
@@ -278,7 +278,9 @@ impl RaftCore {
             && self.state.leader_ready
             && self.state.log.term_at(self.state.commit_index) == Ok(self.state.hard.current_term)
         {
-            self.state.pending_reads.push_back((local_token, request));
+            self.state
+                .pending_reads
+                .push_back((local_token, request, self.state.commit_index));
             return self.start_next_read();
         }
         let command = match request {
@@ -360,7 +362,7 @@ impl RaftCore {
             .retain(|_, waiter| waiter.token != local_token);
         self.state
             .pending_reads
-            .retain(|(token, _)| *token != local_token);
+            .retain(|(token, _, _)| *token != local_token);
         let expired = self
             .state
             .read_rounds
@@ -376,16 +378,18 @@ impl RaftCore {
     fn start_next_read(&mut self) -> Decisions {
         let mut effects = Vec::new();
         while self.state.read_rounds.is_empty() {
-            let Some((token, request)) = self.state.pending_reads.pop_front() else {
+            let Some((token, request, read_index)) = self.state.pending_reads.pop_front() else {
                 break;
             };
             let configuration = self.state.log.effective_configuration().clone();
             let context = ReadContext(self.id()?);
             let votes = [self.config.node_id.clone()].into();
-            if membership::has_quorum(&configuration, &votes) {
+            if membership::has_quorum(&configuration, &votes)
+                && read_index <= self.state.last_applied
+            {
                 effects.push(Effect::ServeRead {
                     local_token: token,
-                    read_index: self.state.commit_index,
+                    read_index,
                     request,
                 });
                 continue;
@@ -395,6 +399,7 @@ impl RaftCore {
                 ReadRound {
                     token,
                     request,
+                    read_index,
                     term: self.state.hard.current_term,
                     configuration: configuration.clone(),
                     votes,
@@ -446,17 +451,29 @@ impl RaftCore {
             return Ok(vec![]);
         }
         round.votes.insert(peer.clone());
-        if !membership::has_quorum(&round.configuration, &round.votes) {
+        self.serve_applied_reads()
+    }
+
+    fn serve_applied_reads(&mut self) -> Decisions {
+        let ready = self.state.read_rounds.iter().find_map(|(context, round)| {
+            (self.state.role == Role::Leader
+                && round.term == self.state.hard.current_term
+                && round.configuration == *self.state.log.effective_configuration()
+                && membership::has_quorum(&round.configuration, &round.votes)
+                && round.read_index <= self.state.last_applied)
+                .then_some(*context)
+        });
+        let Some(context) = ready else {
             return Ok(vec![]);
-        }
+        };
         let round = self
             .state
             .read_rounds
             .remove(&context)
-            .ok_or("missing read round")?;
+            .ok_or("missing ready read round")?;
         let mut effects = vec![Effect::ServeRead {
             local_token: round.token,
-            read_index: self.state.commit_index,
+            read_index: round.read_index,
             request: round.request,
         }];
         effects.extend(self.start_next_read()?);
@@ -484,7 +501,7 @@ impl RaftCore {
         }
         self.state.apply_batches.pop_front();
         self.state.last_applied = through;
-        let mut effects = vec![];
+        let mut effects = self.serve_applied_reads()?;
         for AppliedEntry { index, result } in results {
             let Some(waiter) = self.state.clients.remove(&index) else {
                 continue;

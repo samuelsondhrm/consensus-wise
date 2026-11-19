@@ -207,6 +207,7 @@ fn commit_client_entry(core: &mut RaftCore, index: u64) -> TestResult {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult {
     let mut core = core()?;
     let request = ClientRequest::Execute(ClientCommand::Single(Operation::Get { key: "k".into() }));
@@ -296,7 +297,16 @@ fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult 
             read_context: Some(context),
         })),
     });
-    assert!(served.iter().any(|effect| matches!(
+    assert!(
+        !served
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let applied = core.step(RaftEvent::Applied {
+        through_index: LogIndex(1),
+        results: applied_through(1),
+    });
+    assert!(applied.iter().any(|effect| matches!(
         effect,
         Effect::ServeRead {
             local_token: LocalToken(2),
@@ -304,12 +314,75 @@ fn read_needs_fresh_correlated_quorum_after_current_term_commit() -> TestResult 
             ..
         }
     )));
-    assert!(served.iter().any(|effect| matches!(effect,
+    assert!(applied.iter().any(|effect| matches!(effect,
         Effect::SendRpc { message: RpcRequest::Append(append), .. }
             if append.read_context.is_some_and(|next| next != context))));
     Ok(())
 }
-
+#[test]
+fn read_barrier_covers_commit_while_multiple_apply_batches_are_pending() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let read = core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(30),
+        key: RequestKey {
+            client_id: "reader".into(),
+            request_id: "30".into(),
+        },
+        request: ClientRequest::ClusterStatus,
+        deadline: LogicalTime(10_000),
+    });
+    let (rpc_id, generation, context) = read
+        .iter()
+        .find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == "n2" => Some((*rpc_id, *generation, append.read_context?)),
+            _ => None,
+        })
+        .ok_or("missing read round")?;
+    commit_client_entry(&mut core, 2)?;
+    commit_client_entry(&mut core, 3)?;
+    assert_eq!(core.status()?.commit_index, LogIndex(3));
+    assert_eq!(core.status()?.last_applied, LogIndex(0));
+    let served = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: true,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert!(
+        !served
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    assert_eq!(core.status()?.last_applied, LogIndex(0));
+    let ready = core.step(RaftEvent::Applied {
+        through_index: LogIndex(1),
+        results: applied_through(1),
+    });
+    assert!(ready.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(30),
+            read_index: LogIndex(1),
+            ..
+        }
+    )));
+    Ok(())
+}
 #[test]
 fn losing_leadership_releases_write_waiter_with_unknown_without_undoing_proposal() -> TestResult {
     let mut core = core()?;
