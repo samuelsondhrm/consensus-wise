@@ -99,6 +99,7 @@ fn actor<F: FnMut(RaftEvent) -> Vec<Effect>>(
             status,
         },
         KvStateMachine::default(),
+        LogIndex(0),
         storage,
         Instant::now(),
     )
@@ -364,7 +365,14 @@ async fn real_core_election_reset_selects_and_arms_a_fresh_timeout() -> TestResu
             },
         },
     )?;
-    let mut actor = Actor::new(config, core, KvStateMachine::default(), storage, epoch);
+    let mut actor = Actor::new(
+        config,
+        core,
+        KvStateMachine::default(),
+        LogIndex(0),
+        storage,
+        epoch,
+    );
 
     let candidate = NodeId::try_from("node-2".to_owned())?;
     let before = Instant::now();
@@ -786,27 +794,117 @@ async fn full_ingress_rejects_before_proposal() -> TestResult {
 }
 
 #[tokio::test]
-async fn unavailable_effect_stops_actor_without_acknowledging_client() -> TestResult {
+async fn serve_read_returns_query_result_after_authority_effect() -> TestResult {
     let config = config()?;
     let (storage, _) = memory(&config).await?;
     let actor = actor(config, storage, |event| match event {
-        RaftEvent::ClientReceived { local_token, .. } => vec![
-            Effect::ServeRead {
-                local_token,
-                read_index: LogIndex(0),
-                request: ClientRequest::ClusterStatus,
-            },
-            not_leader(local_token),
-        ],
+        RaftEvent::ClientReceived {
+            local_token,
+            request,
+            ..
+        } => vec![Effect::ServeRead {
+            local_token,
+            read_index: LogIndex(0),
+            request,
+        }],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    assert!(matches!(
+        exchange(address, ping()).await?,
+        Response::Ok {
+            result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
+                raft_types::ClientResult::Single(raft_types::OperationResult::Pong {})
+            ))
+        }
+    ));
+    assert!(matches!(
+        exchange(
+            address,
+            Request::Execute {
+                key: RequestKey {
+                    client_id: "client".into(),
+                    request_id: "2".into(),
+                },
+                command: ClientCommand::Single(Operation::Strlen {
+                    key: "missing".into(),
+                }),
+            }
+        )
+        .await?,
+        Response::Ok {
+            result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
+                raft_types::ClientResult::Single(raft_types::OperationResult::Length(0))
+            ))
+        }
+    ));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_read_waits_for_the_authorized_application_index() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let actor = actor(config, storage, |event| match event {
+        RaftEvent::ClientReceived { local_token, .. } => vec![Effect::ServeRead {
+            local_token,
+            read_index: LogIndex(1),
+            request: ClientRequest::Execute(ClientCommand::Single(Operation::Ping {})),
+        }],
         _ => Vec::new(),
     });
     let (address, server) = start(actor).await?;
     let client = tokio::spawn(exchange(address, ping()));
     assert!(matches!(
         timeout(WAIT, server).await??,
-        Err(ActorError::UnsupportedEffect("ServeRead"))
+        Err(ActorError::ReadIndexNotApplied {
+            requested: LogIndex(1),
+            applied: LogIndex(0),
+        })
     ));
     assert!(timeout(WAIT, client).await??.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn serve_read_applies_through_read_index_before_querying_kv() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let actor = actor(config, storage, |event| match event {
+        RaftEvent::ClientReceived { .. } => vec![Effect::ApplyCommitted {
+            entries: vec![raft_types::LogEntry {
+                index: LogIndex(1),
+                term: Term(1),
+                payload: raft_types::LogPayload::Client {
+                    key: RequestKey {
+                        client_id: "writer".into(),
+                        request_id: "1".into(),
+                    },
+                    command: ClientCommand::Single(Operation::Set {
+                        key: "k".into(),
+                        value: "v".into(),
+                    }),
+                },
+            }],
+        }],
+        RaftEvent::Applied { .. } => vec![Effect::ServeRead {
+            local_token: LocalToken(1),
+            read_index: LogIndex(1),
+            request: ClientRequest::Execute(ClientCommand::Single(Operation::Get {
+                key: "k".into(),
+            })),
+        }],
+        _ => Vec::new(),
+    });
+    let (address, server) = start(actor).await?;
+    assert!(matches!(
+        exchange(address, ping()).await?,
+        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
+            raft_types::ClientResult::Single(raft_types::OperationResult::Value(value))
+        )) } if value == "v"
+    ));
+    server.abort();
     Ok(())
 }
 

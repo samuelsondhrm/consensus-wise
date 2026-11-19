@@ -16,9 +16,10 @@ use raft_transport::{
     tcp::{ListenerOptions, serve},
 };
 use raft_types::{
-    AppliedEntry, ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken,
-    LogEntry, LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest,
-    StorageError, Term, TimerGeneration, TimerKind, TransportError,
+    AppliedEntry, ClientCommand, ClientRequest, ClientResult, ClientSuccess, CommandLimits,
+    CoreStatus, Effect, ErrorCode, LocalToken, LogEntry, LogIndex, LogicalTime, Millis, NodeId,
+    Operation, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest, StorageError, Term,
+    TimerGeneration, TimerKind, TransportError,
 };
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +65,11 @@ pub enum ActorError {
     Capacity(&'static str),
     #[error("core reply does not match the waiting request")]
     ReplyKind,
+    #[error("read index {requested:?} is ahead of applied index {applied:?}")]
+    ReadIndexNotApplied {
+        requested: LogIndex,
+        applied: LogIndex,
+    },
     #[error("core requested unsupported effect {0}")]
     UnsupportedEffect(&'static str),
     #[error("core stopped the node: {0}")]
@@ -138,8 +144,12 @@ pub async fn serve_node_until(
             deadline: LogicalTime(election_delay.0),
         },
     };
+    let applied_index = recovered
+        .snapshot
+        .as_ref()
+        .map_or(LogIndex(0), |snapshot| snapshot.meta.last_included_index);
     let core = RaftCore::new(recovered, core_config)?;
-    let mut actor = Actor::new(config, core, kv, storage, epoch);
+    let mut actor = Actor::new(config, core, kv, applied_index, storage, epoch);
     actor.arm_timer(TimerKind::Election, generation, election_delay, epoch)?;
     actor.serve(listener, shutdown).await
 }
@@ -303,6 +313,7 @@ struct Actor<C> {
     config: NodeConfig,
     core: C,
     kv: KvStateMachine,
+    applied_index: LogIndex,
     storage: StorageWorker,
     epoch: Instant,
     next_id: u64,
@@ -320,6 +331,7 @@ impl<C: EventCore> Actor<C> {
         config: NodeConfig,
         core: C,
         kv: KvStateMachine,
+        applied_index: LogIndex,
         storage: StorageWorker,
         epoch: Instant,
     ) -> Self {
@@ -327,6 +339,7 @@ impl<C: EventCore> Actor<C> {
             config,
             core,
             kv,
+            applied_index,
             storage,
             epoch,
             next_id: 1,
@@ -690,7 +703,11 @@ impl<C: EventCore> Actor<C> {
                 Effect::ApplyCommitted { entries } => {
                     effects.extend(self.apply_committed(&entries)?.into_iter().rev());
                 }
-                Effect::ServeRead { .. } => return Err(ActorError::UnsupportedEffect("ServeRead")),
+                Effect::ServeRead {
+                    local_token,
+                    read_index,
+                    request,
+                } => self.serve_read(local_token, read_index, request)?,
                 Effect::CreateSnapshot { .. } => {
                     return Err(ActorError::UnsupportedEffect("CreateSnapshot"));
                 }
@@ -715,12 +732,44 @@ impl<C: EventCore> Actor<C> {
                 result,
             });
         }
+        self.applied_index = last.index;
         let applied = self.core.step(RaftEvent::Applied {
             through_index: last.index,
             results,
         });
         apply_log::emit(self, entries);
         Ok(applied)
+    }
+
+    fn serve_read(
+        &mut self,
+        local_token: LocalToken,
+        read_index: LogIndex,
+        request: ClientRequest,
+    ) -> Result<(), ActorError> {
+        if self.applied_index < read_index {
+            return Err(ActorError::ReadIndexNotApplied {
+                requested: read_index,
+                applied: self.applied_index,
+            });
+        }
+        let result = match request {
+            ClientRequest::Execute(ClientCommand::Single(
+                op @ (Operation::Ping {} | Operation::Get { .. } | Operation::Strlen { .. }),
+            )) => {
+                let value = self
+                    .kv
+                    .query(&op)
+                    .map_err(|_| ActorError::UnsupportedEffect("KV query"))?;
+                ClientSuccess::Execution(ClientResult::Single(value))
+            }
+            _ => return Err(ActorError::UnsupportedEffect("ServeRead request")),
+        };
+        self.reply(
+            local_token.0,
+            ReplyKind::Client,
+            wire::client_response(raft_types::ClientResponse::Success(result)),
+        )
     }
 
     fn flush_storage(&mut self) -> Result<(), ActorError> {
