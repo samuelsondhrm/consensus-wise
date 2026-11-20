@@ -1,5 +1,7 @@
 mod apply_log;
 mod logs;
+mod reads;
+mod snapshots;
 #[cfg(test)]
 mod tests;
 mod wire;
@@ -9,6 +11,8 @@ use crate::{
     storage_worker::{PersistSubmission, StorageWorker, SubmitError, WorkerError},
 };
 use kv_state_machine::{ApplyError, KvStateMachine, RestoreError, StateMachine};
+pub use logs::LogFormat;
+use logs::Logger;
 use raft_core::{CoreConfig, RaftCore, election::ElectionTimer, log::LogError};
 use raft_transport::{
     protocol::{Request, Response},
@@ -17,10 +21,11 @@ use raft_transport::{
 };
 use raft_types::{
     AppliedEntry, ClientRequest, CommandLimits, CoreStatus, Effect, ErrorCode, LocalToken,
-    LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId, RpcRequest,
-    StorageError, Term, TimerGeneration, TimerKind, TransportError,
+    LogIndex, LogView, LogicalTime, Millis, NodeId, Outcome, RaftEvent, RecoveredState, RpcId,
+    RpcRequest, StorageError, Term, TimerGeneration, TimerKind, TransportError,
 };
 use serde_json::{Value, json};
+use snapshots::{QueuedSnapshot, SnapshotJob};
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     future::{Future, pending},
@@ -66,6 +71,10 @@ pub enum ActorError {
     ReplyKind,
     #[error("core requested unsupported effect {0}")]
     UnsupportedEffect(&'static str),
+    #[error("core requested another snapshot while one was pending")]
+    OverlappingSnapshot,
+    #[error("unexpected snapshot storage completion")]
+    SnapshotCompletion,
     #[error("core stopped the node: {0}")]
     Stopped(String),
 }
@@ -108,6 +117,27 @@ pub async fn serve_node_until(
     election_delay: Millis,
     shutdown: impl Future<Output = ()>,
 ) -> Result<(), ActorError> {
+    serve_node_with_log_format(
+        listener,
+        config,
+        storage,
+        recovered,
+        election_delay,
+        shutdown,
+        LogFormat::default(),
+    )
+    .await
+}
+
+pub(crate) async fn serve_node_with_log_format(
+    listener: TcpListener,
+    config: NodeConfig,
+    storage: StorageWorker,
+    recovered: RecoveredState,
+    election_delay: Millis,
+    shutdown: impl Future<Output = ()>,
+    log_format: LogFormat,
+) -> Result<(), ActorError> {
     config.validate()?;
     if !(config.timing.election_min_ms..=config.timing.election_max_ms).contains(&election_delay.0)
     {
@@ -140,6 +170,7 @@ pub async fn serve_node_until(
     };
     let core = RaftCore::new(recovered, core_config)?;
     let mut actor = Actor::new(config, core, kv, storage, epoch);
+    actor.log_format = log_format;
     actor.arm_timer(TimerKind::Election, generation, election_delay, epoch)?;
     actor.serve(listener, shutdown).await
 }
@@ -148,6 +179,7 @@ trait EventCore {
     fn step(&mut self, event: RaftEvent) -> Vec<Effect>;
     fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError>;
     fn status(&self) -> Result<CoreStatus, LogError>;
+    fn log_view(&self, from_index: Option<LogIndex>, limit: Option<u64>) -> LogView;
 }
 
 impl EventCore for RaftCore {
@@ -173,6 +205,10 @@ impl EventCore for RaftCore {
 
     fn status(&self) -> Result<CoreStatus, LogError> {
         self.status()
+    }
+
+    fn log_view(&self, from_index: Option<LogIndex>, limit: Option<u64>) -> LogView {
+        self.log_view(from_index, limit)
     }
 }
 
@@ -258,6 +294,7 @@ struct Waiter {
     kind: ReplyKind,
     deadline: Instant,
     reply: oneshot::Sender<Response>,
+    read: Option<reads::AuthorizedRead>,
 }
 
 #[derive(Clone, Copy)]
@@ -304,12 +341,14 @@ struct Actor<C> {
     core: C,
     kv: KvStateMachine,
     storage: StorageWorker,
+    log_format: LogFormat,
     epoch: Instant,
     next_id: u64,
     election: Option<Timer>,
     heartbeat: Option<Timer>,
     waiters: BTreeMap<u64, Waiter>,
     persists: VecDeque<PersistSubmission>,
+    snapshot: Option<QueuedSnapshot>,
     outbox: VecDeque<Outbound>,
     active_peers: BTreeSet<NodeId>,
     rpc_tasks: JoinSet<RaftEvent>,
@@ -328,12 +367,14 @@ impl<C: EventCore> Actor<C> {
             core,
             kv,
             storage,
+            log_format: LogFormat::default(),
             epoch,
             next_id: 1,
             election: None,
             heartbeat: None,
             waiters: BTreeMap::new(),
             persists: VecDeque::new(),
+            snapshot: None,
             outbox: VecDeque::new(),
             active_peers: BTreeSet::new(),
             rpc_tasks: JoinSet::new(),
@@ -395,18 +436,20 @@ impl<C: EventCore> Actor<C> {
         self.outbox.clear();
         self.rpc_tasks.shutdown().await;
 
-        let node_id = &self.config.node_id;
-        let drained = drain_storage(self.storage, node_id).await;
+        let logger = Logger {
+            format: self.log_format,
+            node_id: &self.config.node_id,
+            status: self.core.status().ok(),
+        };
+        let drained = drain_storage(self.storage, &logger).await;
         if let Err(error) = &drained {
-            logs::emit(
-                node_id,
+            logger.emit(
                 "storage_shutdown_failed",
                 json!({ "error": error.to_string() }),
             );
         }
         let result = result.and(drained);
-        logs::emit(
-            node_id,
+        logger.emit(
             "node_stopped",
             json!({
                 "error": result.as_ref().err().map(ToString::to_string),
@@ -416,7 +459,15 @@ impl<C: EventCore> Actor<C> {
     }
 
     fn log(&self, event: &str, fields: Value) {
-        logs::emit(&self.config.node_id, event, fields);
+        self.logger().emit(event, fields);
+    }
+
+    fn logger(&self) -> Logger<'_> {
+        Logger {
+            format: self.log_format,
+            node_id: &self.config.node_id,
+            status: self.core.status().ok(),
+        }
     }
 
     async fn run(
@@ -425,7 +476,12 @@ impl<C: EventCore> Actor<C> {
         cancelled: &Notify,
     ) -> Result<(), ActorError> {
         loop {
+            if self.snapshot.is_some() {
+                self.run_snapshot().await?;
+                continue;
+            }
             self.expire_waiters()?;
+            self.serve_ready_reads()?;
             let timer = self.next_timer();
             let wake = timer
                 .map(|timer| timer.deadline)
@@ -438,18 +494,7 @@ impl<C: EventCore> Actor<C> {
                     self.receive(inbound)?;
                 }
                 completion = self.storage.next_completion() => {
-                    let event = completion?.ok_or(ActorError::WorkerDisconnected)?;
-                    if let Some(error) = log_storage_completion(&self.config.node_id, &event, false) {
-                        let error = error.clone();
-                        for effect in self.core.step(event) {
-                            if let Effect::EmitEvent { structured_fields } = effect {
-                                logs::core_event(&structured_fields);
-                            }
-                        }
-                        return Err(error.into());
-                    }
-                    self.step(event)?;
-                    self.flush_storage()?;
+                    self.on_storage_completion(completion?)?;
                 }
                 completed = self.rpc_tasks.join_next(), if !self.rpc_tasks.is_empty() => {
                     if let Some(event) = completed {
@@ -527,6 +572,7 @@ impl<C: EventCore> Actor<C> {
                 kind,
                 deadline: inbound.deadline,
                 reply: inbound.reply,
+                read: None,
             },
         );
         if let RaftEvent::RpcReceived {
@@ -616,20 +662,15 @@ impl<C: EventCore> Actor<C> {
     }
 
     fn step(&mut self, event: RaftEvent) -> Result<(), ActorError> {
-        let mut effects: Vec<_> = self.core.step(event).into_iter().rev().collect();
+        let effects = self.core.step(event).into_iter().rev().collect();
+        self.dispatch(effects)
+    }
+
+    fn dispatch(&mut self, mut effects: Vec<Effect>) -> Result<(), ActorError> {
         while let Some(effect) = effects.pop() {
             match effect {
                 Effect::SelectElectionTimeout { generation } => {
-                    let logical_time = self.logical_time(Instant::now());
-                    let delay = Millis(fastrand::u64(
-                        self.config.timing.election_min_ms..=self.config.timing.election_max_ms,
-                    ));
-                    let selected = self.core.step(RaftEvent::ElectionTimeoutSelected {
-                        generation,
-                        logical_time,
-                        delay,
-                    });
-                    effects.extend(selected.into_iter().rev());
+                    effects.extend(self.select_election_timeout(generation).into_iter().rev());
                 }
                 Effect::Persist { effect_id, batch } => {
                     self.flush_storage()?;
@@ -645,28 +686,7 @@ impl<C: EventCore> Actor<C> {
                     message,
                     term,
                     generation,
-                } => {
-                    self.launch_rpcs();
-                    if self.outbox.len() >= self.config.limits.actor_channel_capacity {
-                        return Err(ActorError::Capacity("pending outbound RPC"));
-                    }
-                    let address = self.core.address(&peer)?;
-                    let deadline = deadline_after(
-                        Instant::now(),
-                        Millis(self.config.timing.rpc_timeout_ms),
-                        "RPC",
-                    )?;
-                    self.outbox.push_back(Outbound {
-                        rpc_id,
-                        peer,
-                        message,
-                        term,
-                        generation,
-                        deadline,
-                        address,
-                    });
-                    self.launch_rpcs();
-                }
+                } => self.queue_rpc(rpc_id, peer, message, term, generation)?,
                 Effect::ReplyRpc { rpc_id, response } => {
                     let (response, kind) = wire::rpc_response(response);
                     self.reply(rpc_id.0, kind, response)?;
@@ -674,13 +694,11 @@ impl<C: EventCore> Actor<C> {
                 Effect::ReplyClient {
                     local_token,
                     response,
-                } => {
-                    self.reply(
-                        local_token.0,
-                        ReplyKind::Client,
-                        wire::client_response(response),
-                    )?;
-                }
+                } => self.reply(
+                    local_token.0,
+                    ReplyKind::Client,
+                    wire::client_response(response),
+                )?,
                 Effect::ArmTimer {
                     kind,
                     generation,
@@ -705,17 +723,111 @@ impl<C: EventCore> Actor<C> {
                         effects.extend(applied.into_iter().rev());
                     }
                 }
-                Effect::ServeRead { .. } => return Err(ActorError::UnsupportedEffect("ServeRead")),
-                Effect::CreateSnapshot { .. } => {
-                    return Err(ActorError::UnsupportedEffect("CreateSnapshot"));
+                Effect::ServeRead {
+                    local_token,
+                    read_index,
+                    request,
+                } => {
+                    self.authorize_read(local_token, read_index, request)?;
                 }
-                Effect::InstallSnapshot { .. } => {
-                    return Err(ActorError::UnsupportedEffect("InstallSnapshot"));
+                Effect::CreateSnapshot {
+                    effect_id,
+                    through_index,
+                    term,
+                    configuration,
+                } => {
+                    return self.queue_snapshot(
+                        SnapshotJob::Create {
+                            effect_id,
+                            through_index,
+                            term,
+                            configuration,
+                        },
+                        effects,
+                    );
                 }
-                Effect::EmitEvent { structured_fields } => logs::core_event(&structured_fields),
+                Effect::InstallSnapshot {
+                    effect_id,
+                    meta,
+                    bytes,
+                } => {
+                    return self.queue_snapshot(
+                        SnapshotJob::Install {
+                            effect_id,
+                            meta,
+                            bytes,
+                        },
+                        effects,
+                    );
+                }
+                Effect::EmitEvent { structured_fields } => {
+                    logs::core_event(self.log_format, structured_fields);
+                }
             }
         }
         Ok(())
+    }
+
+    fn select_election_timeout(&mut self, generation: TimerGeneration) -> Vec<Effect> {
+        let logical_time = self.logical_time(Instant::now());
+        let delay = Millis(fastrand::u64(
+            self.config.timing.election_min_ms..=self.config.timing.election_max_ms,
+        ));
+        self.core.step(RaftEvent::ElectionTimeoutSelected {
+            generation,
+            logical_time,
+            delay,
+        })
+    }
+
+    fn queue_rpc(
+        &mut self,
+        rpc_id: RpcId,
+        peer: NodeId,
+        message: RpcRequest,
+        term: Term,
+        generation: TimerGeneration,
+    ) -> Result<(), ActorError> {
+        self.launch_rpcs();
+        if self.outbox.len() >= self.config.limits.actor_channel_capacity {
+            return Err(ActorError::Capacity("pending outbound RPC"));
+        }
+        let address = self.core.address(&peer)?;
+        let deadline = deadline_after(
+            Instant::now(),
+            Millis(self.config.timing.rpc_timeout_ms),
+            "RPC",
+        )?;
+        self.outbox.push_back(Outbound {
+            rpc_id,
+            peer,
+            message,
+            term,
+            generation,
+            deadline,
+            address,
+        });
+        self.launch_rpcs();
+        Ok(())
+    }
+
+    fn on_storage_completion(&mut self, completion: Option<RaftEvent>) -> Result<(), ActorError> {
+        let event = completion.ok_or(ActorError::WorkerDisconnected)?;
+        if let Some(error) = log_storage_completion(&self.logger(), &event, false) {
+            let error = error.clone();
+            self.notify_fatal_storage(event);
+            return Err(error.into());
+        }
+        self.step(event)?;
+        self.flush_storage()
+    }
+
+    fn notify_fatal_storage(&mut self, event: RaftEvent) {
+        for effect in self.core.step(event) {
+            if let Effect::EmitEvent { structured_fields } = effect {
+                logs::core_event(self.log_format, structured_fields);
+            }
+        }
     }
 
     fn flush_storage(&mut self) -> Result<(), ActorError> {
@@ -803,10 +915,10 @@ impl<C: EventCore> Actor<C> {
     }
 }
 
-async fn drain_storage(storage: StorageWorker, node_id: &NodeId) -> Result<(), ActorError> {
+async fn drain_storage(storage: StorageWorker, logger: &Logger<'_>) -> Result<(), ActorError> {
     let mut first_error = None;
     for event in storage.shutdown().await? {
-        if let Some(error) = log_storage_completion(node_id, &event, true) {
+        if let Some(error) = log_storage_completion(logger, &event, true) {
             first_error.get_or_insert_with(|| error.clone());
         }
     }
@@ -814,24 +926,49 @@ async fn drain_storage(storage: StorageWorker, node_id: &NodeId) -> Result<(), A
 }
 
 fn log_storage_completion<'a>(
-    node_id: &NodeId,
+    logger: &Logger<'_>,
     event: &'a RaftEvent,
     during_shutdown: bool,
 ) -> Option<&'a StorageError> {
-    let RaftEvent::Persisted { effect_id, result } = event else {
-        return None;
-    };
-    let error = result.as_ref().err();
-    logs::emit(
-        node_id,
-        "storage_completed",
-        json!({
-            "effect_id": effect_id,
-            "during_shutdown": during_shutdown,
-            "error": error.map(ToString::to_string),
-        }),
-    );
-    error
+    match event {
+        RaftEvent::Persisted { effect_id, result } => {
+            let error = result.as_ref().err();
+            logger.emit(
+                "storage_completed",
+                json!({
+                    "effect_id": effect_id,
+                    "during_shutdown": during_shutdown,
+                    "error": error.map(ToString::to_string),
+                }),
+            );
+            error
+        }
+        RaftEvent::SnapshotPrepared {
+            effect_id,
+            metadata,
+            result,
+        }
+        | RaftEvent::SnapshotInstalled {
+            effect_id,
+            metadata,
+            result,
+        } => {
+            let error = result.as_ref().err();
+            logger.emit(
+                "snapshot_completed",
+                json!({
+                    "effect_id": effect_id,
+                    "snapshot_id": metadata.snapshot_id,
+                    "last_included_index": metadata.last_included_index,
+                    "publication": if matches!(event, RaftEvent::SnapshotPrepared { .. }) { "create" } else { "install" },
+                    "during_shutdown": during_shutdown,
+                    "error": error.map(ToString::to_string),
+                }),
+            );
+            error.filter(|error| crate::storage_worker::snapshot_failure_is_fatal(error))
+        }
+        _ => None,
+    }
 }
 
 fn timer_name(kind: TimerKind) -> &'static str {

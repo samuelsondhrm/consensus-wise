@@ -4,8 +4,9 @@ pub mod config;
 mod server;
 pub mod storage_worker;
 
+pub use actor::LogFormat;
 use raft_types::{Effect, Unsupported};
-pub use server::{ServerError, run};
+pub use server::{ServerError, run, run_with_log_format};
 
 /// # Errors
 /// Always reports unsupported; no effect is silently acknowledged.

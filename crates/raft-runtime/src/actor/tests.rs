@@ -1,3 +1,6 @@
+mod reads;
+mod snapshots;
+
 use super::*;
 use raft_storage::{Fault, MemoryStorage, Storage};
 use raft_transport::{
@@ -69,6 +72,18 @@ impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
 
     fn status(&self) -> Result<CoreStatus, LogError> {
         Ok(self.status.clone())
+    }
+
+    fn log_view(&self, _from_index: Option<LogIndex>, _limit: Option<u64>) -> raft_types::LogView {
+        raft_types::LogView {
+            term: self.status.term,
+            leader_id: self.status.leader_hint.leader_id.clone(),
+            commit_index: self.status.commit_index,
+            last_applied: self.status.last_applied,
+            snapshot_meta: None,
+            entries: Vec::new(),
+            next_from: None,
+        }
     }
 }
 
@@ -794,17 +809,21 @@ async fn unavailable_effect_stops_actor_without_acknowledging_client() -> TestRe
             Effect::ServeRead {
                 local_token,
                 read_index: LogIndex(0),
-                request: ClientRequest::ClusterStatus,
+                request: ClientRequest::Execute(ClientCommand::Transaction(Vec::new())),
             },
             not_leader(local_token),
         ],
         _ => Vec::new(),
     });
+    let mut actor = actor;
+    actor.core.status.role = Role::Leader;
     let (address, server) = start(actor).await?;
     let client = tokio::spawn(exchange(address, ping()));
     assert!(matches!(
         timeout(WAIT, server).await??,
-        Err(ActorError::UnsupportedEffect("ServeRead"))
+        Err(ActorError::UnsupportedEffect(
+            "ServeRead for a write request"
+        ))
     ));
     assert!(timeout(WAIT, client).await??.is_err());
     Ok(())

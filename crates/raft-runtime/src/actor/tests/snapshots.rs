@@ -1,0 +1,277 @@
+use super::*;
+use raft_storage::{FileStorage, SnapshotChunk, snapshot_meta};
+use raft_types::{
+    LogEntry, LogPayload, OperationResult, SnapshotMeta, SnapshotReceipt, StateMachineSnapshot,
+};
+use std::{fs, path::PathBuf};
+
+fn append() -> LogPayload {
+    LogPayload::Client {
+        key: RequestKey {
+            client_id: "client".into(),
+            request_id: "1".into(),
+        },
+        command: ClientCommand::Single(Operation::Append {
+            key: "k".into(),
+            value: "x".into(),
+        }),
+    }
+}
+
+#[tokio::test]
+async fn creates_at_the_applied_boundary_and_recovers_kv_and_dedup_from_disk() -> TestResult {
+    struct RemoveDir(PathBuf);
+    impl Drop for RemoveDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let config = config()?;
+    let dir = RemoveDir(std::env::temp_dir().join(format!(
+        "raft-runtime-snapshot-{}-{:016x}",
+        std::process::id(),
+        fastrand::u64(..)
+    )));
+    fs::create_dir(&dir.0)?;
+    let cluster_id = config.cluster_id.clone();
+    let node_id = config.node_id.clone();
+    let initial = config.initial_configuration.clone();
+    let path = dir.0.clone();
+    let (storage, _) = StorageWorker::start(1, move || {
+        Ok(FileStorage::open(path, cluster_id, node_id, initial))
+    })
+    .await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let expected_config = config.initial_configuration.clone();
+    let create = |index| Effect::CreateSnapshot {
+        effect_id: EffectId(index),
+        through_index: LogIndex(index),
+        term: Term(1),
+        configuration: expected_config.clone(),
+    };
+    let mut actor = actor(config.clone(), storage, move |event| {
+        let _ = tx.send(event);
+        Vec::new()
+    });
+    let payload = append();
+    let _ = actor.kv.apply(LogIndex(1), &payload)?;
+    actor.dispatch(vec![create(2)])?;
+    actor.run_snapshot().await?;
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::SnapshotPrepared {
+            effect_id: EffectId(2),
+            result: Err(StorageError::InvalidBatch(_)),
+            ..
+        }
+    ));
+    assert!(!dir.0.join("snapshots/current.json").exists());
+
+    actor.dispatch(vec![create(1)])?;
+    actor.run_snapshot().await?;
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::SnapshotPrepared { effect_id: EffectId(1), result: Ok(_), metadata, }
+            if metadata.last_included_index == LogIndex(1) && metadata.committed_configuration == expected_config
+    ));
+    actor.finish(Ok(())).await?;
+    let mut backend = FileStorage::open(&dir.0, config.cluster_id, config.node_id, expected_config);
+    let snapshot = backend
+        .recover()?
+        .snapshot
+        .ok_or("missing recovered snapshot")?;
+    assert_eq!(snapshot.meta.last_included_index, LogIndex(1));
+    let mut restarted = KvStateMachine::default();
+    restarted.restore_snapshot(snapshot.state_machine)?;
+    let _ = restarted.apply(LogIndex(2), &payload)?;
+    assert_eq!(
+        restarted.query(&Operation::Get { key: "k".into() })?,
+        OperationResult::Value("x".into())
+    );
+    Ok(())
+}
+
+struct PublishProbe {
+    storage: MemoryStorage,
+    calls: mpsc::UnboundedSender<()>,
+    fail: bool,
+}
+
+impl Storage for PublishProbe {
+    fn recover(&mut self) -> Result<RecoveredState, StorageError> {
+        self.storage.recover()
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        bytes: &[u8],
+    ) -> Result<SnapshotReceipt, StorageError> {
+        let _ = self.calls.send(());
+        if self.fail {
+            self.storage.fail_next(Fault::Sync);
+        }
+        self.storage.publish_snapshot(meta, bytes)
+    }
+}
+
+#[tokio::test]
+async fn installs_only_after_validation_and_durable_publication() -> TestResult {
+    for (invalid_kv, fail_write) in [(true, false), (false, true), (false, false)] {
+        let config = config()?;
+        let initial = config.initial_configuration.clone();
+        let (calls, mut attempts) = mpsc::unbounded_channel();
+        let (storage, _) = StorageWorker::start(1, move || {
+            Ok(PublishProbe {
+                storage: MemoryStorage::new(initial),
+                calls,
+                fail: fail_write,
+            })
+        })
+        .await?;
+        let (tx, mut events) = mpsc::unbounded_channel();
+        let mut donor = KvStateMachine::default();
+        let _ = donor.apply(LogIndex(1), &LogPayload::Noop)?;
+        let _ = donor.apply(LogIndex(2), &append())?;
+        let mut snapshot = donor.export_snapshot()?;
+        if invalid_kv {
+            snapshot.dedup.extend(donor.export_snapshot()?.dedup);
+        }
+        let bytes = serde_json::to_vec(&snapshot)?;
+        let meta = snapshot_meta(
+            LogIndex(2),
+            Term(1),
+            config.initial_configuration.clone(),
+            &bytes,
+        );
+        let mut actor = actor(config, storage, move |event| {
+            let _ = tx.send(event);
+            Vec::new()
+        });
+        let _ = actor.kv.apply(LogIndex(1), &LogPayload::Noop)?;
+        let mut effects = Vec::new();
+        if !invalid_kv {
+            effects.push(Effect::ApplyCommitted {
+                entries: vec![LogEntry {
+                    index: LogIndex(3),
+                    term: Term(1),
+                    payload: append(),
+                }],
+            });
+        }
+        effects.push(Effect::InstallSnapshot {
+            effect_id: EffectId(4),
+            meta,
+            bytes,
+        });
+        actor.dispatch(effects)?;
+        assert_eq!(actor.kv.last_applied(), LogIndex(1));
+        let result = actor.run_snapshot().await;
+        let RaftEvent::SnapshotInstalled {
+            effect_id,
+            result: published,
+            ..
+        } = next(&mut events).await?
+        else {
+            return Err("expected install completion".into());
+        };
+        assert_eq!(effect_id, EffectId(4));
+        if invalid_kv {
+            result?;
+            assert!(matches!(published, Err(StorageError::InvalidBatch(_))));
+            assert_eq!(actor.kv.last_applied(), LogIndex(1));
+            assert!(attempts.try_recv().is_err());
+        } else if fail_write {
+            assert!(matches!(
+                result,
+                Err(ActorError::Storage(StorageError::Io(_)))
+            ));
+            assert!(matches!(published, Err(StorageError::Io(_))));
+            assert_eq!(actor.kv.last_applied(), LogIndex(1));
+            assert_eq!(timeout(WAIT, attempts.recv()).await?, Some(()));
+            assert!(events.try_recv().is_err());
+        } else {
+            result?;
+            assert!(published.is_ok());
+            assert_eq!(timeout(WAIT, attempts.recv()).await?, Some(()));
+            assert!(matches!(
+                next(&mut events).await?,
+                RaftEvent::Applied {
+                    through_index: LogIndex(3),
+                    ..
+                }
+            ));
+            assert_eq!(
+                actor.kv.query(&Operation::Get { key: "k".into() })?,
+                OperationResult::Value("x".into())
+            );
+        }
+        actor.storage.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn worker_orders_wal_publication_and_chunk_reads_under_one_budget() -> TestResult {
+    use crate::storage_worker::{SnapshotPublication, SnapshotSubmission};
+
+    let initial = config()?.initial_configuration;
+    let bytes = serde_json::to_vec(&StateMachineSnapshot {
+        last_applied: LogIndex(1),
+        values: BTreeMap::new(),
+        dedup: Vec::new(),
+    })?;
+    let metadata = snapshot_meta(LogIndex(1), Term(1), initial.clone(), &bytes);
+    let (mut worker, _) = StorageWorker::start(3, move || Ok(MemoryStorage::new(initial))).await?;
+    worker.try_persist(
+        EffectId(1),
+        PersistBatch {
+            effect_id: EffectId(1),
+            hard_state: None,
+            truncate_from: None,
+            entries: vec![LogEntry {
+                index: LogIndex(1),
+                term: Term(1),
+                payload: LogPayload::Noop,
+            }],
+        },
+    )?;
+    worker.try_publish_snapshot(SnapshotSubmission {
+        publication: SnapshotPublication::Create,
+        effect_id: EffectId(2),
+        metadata: metadata.clone(),
+        bytes: bytes.clone(),
+    })?;
+    let chunk = SnapshotChunk {
+        id: metadata.snapshot_id,
+        offset: 2,
+        max_bytes: 7,
+    };
+    let read = worker.try_read_snapshot(chunk.clone())?;
+    assert_eq!(worker.pending(), 3);
+    assert!(matches!(
+        worker.try_read_snapshot(chunk),
+        Err(mpsc::error::TrySendError::Full(_))
+    ));
+    let actual = timeout(WAIT, read).await??;
+    assert_eq!(actual, bytes.get(2..9).ok_or("missing expected chunk")?);
+    assert_eq!(worker.pending(), 2);
+    let completions = worker.shutdown().await?;
+    assert!(matches!(
+        completions.as_slice(),
+        [
+            RaftEvent::Persisted {
+                effect_id: EffectId(1),
+                result: Ok(_),
+                ..
+            },
+            RaftEvent::SnapshotPrepared {
+                effect_id: EffectId(2),
+                result: Ok(_),
+                ..
+            },
+        ]
+    ));
+    Ok(())
+}
