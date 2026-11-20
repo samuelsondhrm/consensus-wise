@@ -28,8 +28,9 @@ The intended system follows these specifications:
 The current implementation provides shared contracts, persistence-gated election
 transitions, durable log replication and committed writes/transactions, complete
 retry-result caching, deterministic simulation, memory/file WAL and snapshot
-storage, and a TCP actor runtime. Runtime read serving, membership changes, snapshot
-transfer/execution and deployment remain incomplete.
+storage, a TCP actor runtime, and a four-node Compose deployment. Read
+authority and runtime read serving are implemented. Membership changes and
+snapshot transfer remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -48,6 +49,9 @@ cargo build --workspace --locked
 ```
 
 ### Server and client
+
+See the [Compose guide](deploy/README.md) to run all four servers and a
+separate CLI container. The [rehearsal guide](docs/demo.md) covers failure scenarios.
 
 Inspect the available entry points:
 
@@ -72,8 +76,8 @@ The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
 resets. Followers reply with `not_leader`. Leaders replicate and apply writes and
-transactions. Core authorizes standalone reads and diagnostics; runtime serving
-of those requests is pending. Membership
+transactions. Standalone reads and diagnostics wait for fresh quorum authority
+and the required applied index. Membership
 requests also require their staging and reconfiguration lifecycle.
 
 The CLI takes its request key from a locked session file (`--session`, default
