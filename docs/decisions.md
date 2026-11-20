@@ -76,10 +76,10 @@ boundaries and unavailable behavior are described in [architecture](architecture
 
 The heartbeat interval is fixed at 200 ms in core; the runtime heartbeat config
 field does not currently alter it. Election timeout selection uses the actor's
-configured range. Storage-side snapshots exist, but core/runtime snapshot execution
-is incomplete. Core read authority is available, but the runtime still rejects
-`ServeRead`, so network `ping`, `get`, `strln`, `request_log`, and `cluster_status`
-remain unavailable until runtime wiring. Membership changes are unavailable
+configured range. The worker executes snapshot publication and reads. Core
+snapshot transfer is pending. Runtime serves standalone reads and diagnostics
+after the core's quorum authority and the application index barrier.
+Membership changes are unavailable
 pending staging and reconfiguration. These limitations do not change the durable
 write and transaction path.
 

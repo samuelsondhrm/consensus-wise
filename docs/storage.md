@@ -4,9 +4,9 @@ The storage contract covers logical log operations, durable WAL persistence, and
 storage-side snapshot publication and recovery. Implementations are in
 `raft-core/src/log.rs` and `raft-storage`. Memory and file backends share WAL
 validation and snapshot helpers. `RaftCore::step` uses the replication helpers
-for log matching, peer progress and commitment. Core snapshot staging and runtime
-snapshot execution are unavailable; backend publication and chunk reads are
-synchronous storage APIs.
+for log matching, peer progress and commitment. The runtime worker calls the
+synchronous snapshot publication and read APIs. Core snapshot staging and
+transfer are pending.
 
 ## Logical log
 
@@ -226,8 +226,8 @@ Pure functions; term handling and effect plumbing stay in the core facade.
 - Clients: once the no-op is durable, writes and transactions become one `Client`
   entry and a waiter keyed by index + term. `Applied` answers it with the result, or
   `unavailable`/`unknown` when another term's entry won that index. Standalone reads,
-  `request_log` and `cluster_status` now receive core read authority, but runtime
-  execution of `ServeRead` is pending. Membership also requires staged catch-up
+  `request_log` and `cluster_status` receive core read authority. Runtime
+  executes `ServeRead` after the application index barrier. Membership requires staged catch-up
   and serialized reconfiguration. `ClientExpired` drops the waiter, never the entry.
 - Runtime: `ApplyCommitted` applies each entry to the KV state machine in order and
   returns one `Applied`; an apply error stops the node.

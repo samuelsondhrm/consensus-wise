@@ -2,12 +2,11 @@
 
 `raft_runtime::storage_worker::StorageWorker` adapts the synchronous `Storage`
 trait to asynchronous runtime code. One dedicated OS thread owns the backend,
-opens it, recovers it, executes persistence commands and drops it. No thread per
+opens it, recovers it, executes WAL and snapshot commands and drops it. No thread per
 write is created, and backend calls do not run on a Tokio async executor thread.
 The existing `Storage` trait is unchanged.
 
-The server does not instantiate this worker yet. This module provides the tested
-adapter; actor wiring and durable server startup remain separate work.
+The server starts a worker with its identity-checked, locked disk backend.
 
 ## Startup and API
 
@@ -15,8 +14,10 @@ adapter; actor wiring and durable server startup remain separate work.
 |---|---|
 | `StorageWorker::start(capacity, open).await` | Run the factory and recovery on the storage thread; return `(worker, RecoveredState)` only after success |
 | `try_persist(effect_id, batch)` | Submit without waiting; return `Full` or `Closed` with ownership of the unsent tuple |
-| `next_completion().await` | Receive the next ordered `RaftEvent::Persisted`, or report an unexpected disconnect with incomplete work |
-| `pending()` | Count accepted commands whose completions have not been received |
+| `try_publish_snapshot(submission)` | Queue create or install publication in the same FIFO as WAL writes |
+| `try_read_snapshot(chunk)` | Queue a chunk read in that FIFO and return a future for its bytes |
+| `next_completion().await` | Receive the next ordered `Persisted`, `SnapshotPrepared`, or `SnapshotInstalled`, or report an unexpected disconnect with incomplete work |
+| `pending()` | Count accepted commands including completed results that have yet to be consumed |
 | `shutdown().await` | Close ingress, drain remaining events in order and join the thread; return those events to the caller |
 
 The opening factory must be `Send + 'static`; the storage it constructs only
@@ -87,8 +88,11 @@ call. Shutdown requires an active Tokio runtime and cannot forcibly interrupt a
 storage call that never returns. The runtime should apply its own operational
 shutdown deadline.
 
-Snapshot operations are not dispatched by this worker API yet; they must later
-join the same ordered storage path rather than accessing the backend elsewhere.
+Snapshot publication emits a completion with the effect ID and expected
+snapshot metadata. Snapshot validation rejections are recoverable. I/O and
+corruption errors latch the worker failure. Chunk reads return through a
+one-shot response. The read keeps its share of the outstanding-work budget
+until the receiver consumes the result or the worker discards it.
 
 ## Verification
 

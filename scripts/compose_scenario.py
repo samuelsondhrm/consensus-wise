@@ -50,6 +50,19 @@ class Compose:
 
     def direct_write(self, node, request_id, key, value):
         frame = self.execute_frame(request_id, {"set": {"key": key, "value": value}})
+        return self.direct_exchange(node, frame)
+
+    def direct_read(self, node):
+        payload = json.dumps({
+            "version": 1, "id": self.project, "method": "execute",
+            "params": {
+                "client_id": self.project, "request_id": "100",
+                "command": {"single": {"get": {"key": "partition-probe"}}},
+            },
+        }).encode()
+        return self.direct_exchange(node, len(payload).to_bytes(4, "big") + payload)
+
+    def direct_exchange(self, node, frame):
         result = self.run_raw(
             "run", "--rm", "-T", "--entrypoint", "timeout", "client", "2", "bash", "-ec",
             'exec 3<>"/dev/tcp/$1/7000"; cat >&3; cat <&3', "exchange-frame", node,
