@@ -23,3 +23,16 @@ workspace:
   script:
     - rustup component add rustfmt clippy
     - ./scripts/check.sh
+
+container-image:
+  image: docker:29.1.2-cli
+  stage: check
+  tags:
+    - linux
+    - docker
+  rules:
+    - if: '$RAFT_DOCKER_CI == "1"'
+  script:
+    - docker info
+    - docker compose -f deploy/compose.yaml config --quiet
+    - docker compose -f deploy/compose.yaml build node-1
