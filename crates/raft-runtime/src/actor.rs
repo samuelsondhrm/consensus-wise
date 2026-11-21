@@ -832,8 +832,19 @@ impl<C: EventCore> Actor<C> {
 
     fn flush_storage(&mut self) -> Result<(), ActorError> {
         while let Some((id, batch)) = self.persists.pop_front() {
+            let first_index = batch.entries.first().map(|entry| entry.index);
+            let entry_count = batch.entries.len();
+            let truncate_from = batch.truncate_from;
             match self.storage.try_persist(id, batch) {
-                Ok(()) => self.log("storage_submitted", json!({ "effect_id": id })),
+                Ok(()) => self.log(
+                    "storage_submitted",
+                    json!({
+                        "effect_id": id,
+                        "first_index": first_index,
+                        "entry_count": entry_count,
+                        "truncate_from": truncate_from,
+                    }),
+                ),
                 Err(SubmitError::Full(submission)) => {
                     self.persists.push_front(submission);
                     break;
@@ -937,6 +948,7 @@ fn log_storage_completion<'a>(
                 "storage_completed",
                 json!({
                     "effect_id": effect_id,
+                    "durable_log_end": result.as_ref().ok().map(|receipt| receipt.durable_log_end),
                     "during_shutdown": during_shutdown,
                     "error": error.map(ToString::to_string),
                 }),

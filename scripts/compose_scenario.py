@@ -117,15 +117,15 @@ class Compose:
 
         return wait_for(f"write {request_id} via {seeds}", probe)
 
-    def applied(self, node, request_id, remaining, index=None):
+    def records(self, node, remaining):
         try:
             output = self.run("logs", "--no-color", "--no-log-prefix", node, timeout=remaining)
         except subprocess.TimeoutExpired:
-            return None
-        for line in reversed(output.stdout.splitlines()):
-            if not line.startswith("{"):
-                continue
-            record = json.loads(line)
+            return []
+        return [json.loads(line) for line in output.stdout.splitlines() if line.startswith("{")]
+
+    def applied(self, node, request_id, remaining, index=None):
+        for record in reversed(self.records(node, remaining)):
             if record.get("event") != "entries_applied" or not record.get("status"):
                 continue
             for entry in record["entries"]:
