@@ -910,6 +910,7 @@ mod redirect_tests {
         Send(Response),
         Garbage,
         Silent,
+        Disconnect,
     }
 
     fn bind() -> std::io::Result<(TcpListener, String)> {
@@ -944,6 +945,7 @@ mod redirect_tests {
                         thread::sleep(Duration::from_secs(2));
                         Ok(())
                     }
+                    Reply::Disconnect => Ok(()),
                 };
                 if written.is_err() {
                     return;
@@ -1098,6 +1100,41 @@ mod redirect_tests {
         assert!(result.is_err());
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(requests(&unused_seen), []);
+        Ok(())
+    }
+
+    #[test]
+    fn removed_leader_disconnect_resends_the_same_admin_request() -> TestResult {
+        let (old_listener, old_leader) = bind()?;
+        let (follower_listener, follower) = bind()?;
+        let (new_listener, new_leader) = bind()?;
+        let removal = Request::RemoveMember {
+            key: RequestKey {
+                client_id: "admin".into(),
+                request_id: "4".into(),
+            },
+            node_id: NodeId::try_from("n1".to_owned())?,
+        };
+        let committed = Response::Ok {
+            result: ResponseResult::Client(ClientSuccess::Configuration(
+                raft_types::Configuration {
+                    index: LogIndex(9),
+                    voters: std::collections::BTreeMap::new(),
+                },
+            )),
+        };
+        let old_seen = serve(old_listener, vec![Reply::Disconnect]);
+        let follower_seen = serve(follower_listener, vec![not_leader(Some(&new_leader))]);
+        let new_seen = serve(new_listener, vec![Reply::Send(committed.clone())]);
+
+        let response = client(&[&old_leader, &follower], 5_000)?.send(removal.clone())?;
+
+        assert_eq!(response, committed);
+        let sent = [old_seen, follower_seen, new_seen]
+            .iter()
+            .flat_map(requests)
+            .collect::<Vec<_>>();
+        assert_eq!(sent, vec![removal; 3]);
         Ok(())
     }
 }
