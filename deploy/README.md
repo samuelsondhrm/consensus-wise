@@ -35,8 +35,34 @@ operation with the `--client-id` and `--request-id` printed on stderr. The
 client also has the repository fixtures mounted read-only at `/fixtures`.
 
 The servers accept writes, transactions, quorum-authorized standalone reads,
-and diagnostics. Membership and peer snapshot transfer require further
-core integration.
+and diagnostics.
+
+## Optional joiner
+
+Start the extra server in explicit `join` mode with its own data volume.
+Its identity and address are `node-5` and `node-5:7000`. It shares the
+cluster ID and initial four-voter configuration with the other servers.
+
+```sh
+docker compose -f deploy/compose.yaml up -d node-5
+docker compose -f deploy/compose.yaml logs node-5
+docker compose -f deploy/compose.yaml restart node-5
+```
+
+Starting or restarting the container leaves the original voter set intact.
+Promotion through `member add` and snapshot catch-up require consensus and
+replication support. The joiner smoke test starts a disposable Compose
+project, verifies that the joiner stays a follower and denies a vote, and
+repeats the startup check with the same volume after restart.
+
+```sh
+python3 scripts/compose_joiner.py
+```
+
+Include `--profile joiners` in `docker compose ... down` to remove the
+optional server along with the rest of the cluster while keeping volumes.
+
+## Restart and stop
 
 Restart a node with its existing data volume.
 

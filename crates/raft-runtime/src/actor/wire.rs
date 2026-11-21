@@ -1,8 +1,8 @@
 use raft_transport::protocol::{Request, RequestEnvelope, Response, ResponseResult};
 use raft_types::{
-    ClientError, ClientRequest, ClientResponse, ConfigurationChange, ErrorCode, LocalToken,
-    LogicalTime, Member, NodeId, Outcome, RaftEvent, RequestKey, RpcId, RpcRequest, RpcResponse,
-    TransportError,
+    ClientError, ClientRequest, ClientResponse, ConfigurationChange, ErrorCode,
+    InstallSnapshotRequest, LocalToken, LogicalTime, Member, NodeId, Outcome, RaftEvent,
+    RequestKey, RpcId, RpcRequest, RpcResponse, TransportError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11,6 +11,27 @@ pub(super) enum ReplyKind {
     Vote,
     Append,
     Snapshot,
+}
+
+pub(super) fn check_snapshot_chunk(
+    request: &InstallSnapshotRequest,
+    max_raw_bytes: usize,
+) -> Result<(), String> {
+    let encoded = request.data_base64.as_str();
+    let digits = encoded
+        .strip_suffix("==")
+        .or_else(|| encoded.strip_suffix('='))
+        .unwrap_or(encoded)
+        .len();
+    // Each complete group of four digits encodes three bytes. The core decodes
+    // and validates the payload when deciding whether to stage the chunk.
+    let raw_bytes = digits / 4 * 3 + digits % 4 * 3 / 4;
+    if raw_bytes > max_raw_bytes {
+        return Err(format!(
+            "snapshot chunk encodes {raw_bytes} bytes, above the configured limit of {max_raw_bytes}"
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn inbound(request: Request, id: u64, deadline: LogicalTime) -> (RaftEvent, ReplyKind) {

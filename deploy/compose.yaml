@@ -32,6 +32,12 @@ services:
     volumes:
       - ./configs/node-4.json:/etc/raft/node.json:ro
       - node-4-data:/data
+  node-5:
+    <<: *node
+    profiles: [joiners]
+    volumes:
+      - ./configs/node-5.json:/etc/raft/node.json:ro
+      - node-5-data:/data
   client:
     image: consensus-wise:local
     pull_policy: never
@@ -73,5 +79,6 @@ volumes:
   node-2-data:
   node-3-data:
   node-4-data:
+  node-5-data:
   client-sessions:
   portainer-data:

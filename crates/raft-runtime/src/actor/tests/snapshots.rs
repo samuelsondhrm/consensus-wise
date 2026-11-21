@@ -1,7 +1,8 @@
 use super::*;
 use raft_storage::{FileStorage, SnapshotChunk, snapshot_meta};
 use raft_types::{
-    LogEntry, LogPayload, OperationResult, SnapshotMeta, SnapshotReceipt, StateMachineSnapshot,
+    InstallSnapshotRequest, InstallSnapshotResponse, LogEntry, LogPayload, OperationResult,
+    SnapshotMeta, SnapshotReceipt, StateMachineSnapshot,
 };
 use std::{fs, path::PathBuf};
 
@@ -16,6 +17,95 @@ fn append() -> LogPayload {
             value: "x".into(),
         }),
     }
+}
+
+#[tokio::test]
+async fn snapshot_tcp_limits_raw_bytes_and_returns_the_peer_resume_offset() -> TestResult {
+    let mut config = config()?;
+    config.limits.snapshot_chunk_bytes = 4;
+    let (storage, _) = memory(&config).await?;
+    let leader_id = config.node_id.clone();
+    let peer = NodeId::try_from("node-2".to_owned())?;
+    let expected = InstallSnapshotRequest {
+        term: Term(3),
+        leader_id: leader_id.clone(),
+        meta: snapshot_meta(
+            LogIndex(9),
+            Term(2),
+            config.initial_configuration.clone(),
+            b"abcdefgh",
+        ),
+        offset: 4,
+        data_base64: "ZWZnaA==".into(), // Four raw bytes.
+        done: true,
+    };
+    let mut over_limit = expected.clone();
+    // Five raw bytes have the same padded wire length as four.
+    over_limit.data_base64 = "ZGVmZ2g=".into();
+    let reply = InstallSnapshotResponse {
+        term: Term(3),
+        accepted: false,
+        next_offset: 0,
+        installed: false,
+    };
+    let response = reply.clone();
+    let (tx, mut requests) = mpsc::unbounded_channel();
+    let receiver = actor(config, storage, move |event| match event {
+        RaftEvent::RpcReceived {
+            rpc_id,
+            from,
+            message: RpcRequest::Snapshot(request),
+        } => {
+            let _ = tx.send((from, request));
+            vec![Effect::ReplyRpc {
+                rpc_id,
+                response: RpcResponse::Snapshot(response.clone()),
+            }]
+        }
+        _ => Vec::new(),
+    });
+    let (address, server) = start(receiver).await?;
+    assert!(
+        matches!(exchange(address, Request::InstallSnapshot(Box::new(over_limit.clone()))).await?,
+        Response::Error { error } if error.code == ErrorCode::InvalidRequest
+        && error.outcome == Outcome::NotSubmitted)
+    );
+
+    let outbound = |request| Outbound {
+        rpc_id: RpcId(7),
+        peer: peer.clone(),
+        message: RpcRequest::Snapshot(Box::new(request)),
+        term: Term(3),
+        generation: TimerGeneration(2),
+        deadline: Instant::now() + WAIT,
+        address: Some(address.to_string()),
+    };
+    assert!(matches!(
+        outbound(over_limit).send(1_048_576, 4).await,
+        RaftEvent::RpcCompleted {
+            rpc_id: RpcId(7),
+            result: Err(TransportError::InvalidFrame(_)),
+            ..
+        }
+    ));
+    assert!(requests.try_recv().is_err());
+
+    assert_eq!(
+        outbound(expected.clone()).send(1_048_576, 4).await,
+        RaftEvent::RpcCompleted {
+            rpc_id: RpcId(7),
+            peer,
+            sent_term: Term(3),
+            generation: TimerGeneration(2),
+            result: Ok(RpcResponse::Snapshot(reply)),
+        }
+    );
+    assert_eq!(
+        timeout(WAIT, requests.recv()).await?,
+        Some((leader_id, Box::new(expected)))
+    );
+    server.abort();
+    Ok(())
 }
 
 #[tokio::test]

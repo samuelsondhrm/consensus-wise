@@ -629,6 +629,108 @@ async fn core_log_effect_does_not_interrupt_client_reply() -> TestResult {
 }
 
 #[tokio::test]
+async fn admin_tcp_keeps_request_identity_and_routes_out_of_order_replies() -> TestResult {
+    use raft_types::{ClientSuccess, ConfigurationChange, Member};
+
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let learner = NodeId::try_from("node-5".to_owned())?;
+    let removed = config.node_id.clone();
+    let mut pending = Vec::new();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let initial = config.initial_configuration.clone();
+    let actor = actor(config, storage, move |event| {
+        let RaftEvent::ClientReceived {
+            local_token,
+            key,
+            request,
+            ..
+        } = event
+        else {
+            return Vec::new();
+        };
+        let (index, voters) = match &request {
+            ClientRequest::ChangeMembership(ConfigurationChange::Add { member }) => {
+                let mut voters = initial.voters.clone();
+                voters.insert(member.node_id.clone(), member.address.clone());
+                (LogIndex(10), voters)
+            }
+            ClientRequest::ChangeMembership(ConfigurationChange::Remove { node_id }) => {
+                let mut voters = initial.voters.clone();
+                voters.remove(node_id);
+                (LogIndex(11), voters)
+            }
+            _ => return Vec::new(),
+        };
+        let _ = tx.send((key, request));
+        pending.push(Effect::ReplyClient {
+            local_token,
+            response: ClientResponse::Success(ClientSuccess::Configuration(
+                raft_types::Configuration { index, voters },
+            )),
+        });
+        if pending.len() == 2 {
+            return pending.drain(..).rev().collect();
+        }
+        Vec::new()
+    });
+    let (address, server) = start(actor).await?;
+    let add_key = RequestKey {
+        client_id: "join-admin".into(),
+        request_id: "19".into(),
+    };
+    let remove_key = RequestKey {
+        client_id: "remove-admin".into(),
+        request_id: "23".into(),
+    };
+    let target = "node-5:7000".to_owned();
+    let (add, remove) = tokio::join!(
+        exchange(
+            address,
+            Request::AddMember {
+                key: add_key.clone(),
+                node_id: learner.clone(),
+                address: target.clone()
+            }
+        ),
+        exchange(
+            address,
+            Request::RemoveMember {
+                key: remove_key.clone(),
+                node_id: removed.clone()
+            }
+        ),
+    );
+    assert!(
+        matches!(add?, Response::Ok { result: ResponseResult::Client(ClientSuccess::Configuration(config)) }
+        if config.index == LogIndex(10) && config.voters.get(&learner) == Some(&target))
+    );
+    assert!(
+        matches!(remove?, Response::Ok { result: ResponseResult::Client(ClientSuccess::Configuration(config)) }
+        if config.index == LogIndex(11) && !config.voters.contains_key(&removed))
+    );
+    let received = [
+        timeout(WAIT, events.recv()).await?,
+        timeout(WAIT, events.recv()).await?,
+    ];
+    assert!(received.contains(&Some((
+        add_key,
+        ClientRequest::ChangeMembership(ConfigurationChange::Add {
+            member: Member {
+                node_id: learner,
+                address: target
+            },
+        })
+    ))));
+    assert!(received.contains(&Some((
+        remove_key,
+        ClientRequest::ChangeMembership(ConfigurationChange::Remove { node_id: removed })
+    ))));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn outbound_rpc_preserves_term_generation_and_serializes_each_peer() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let peer_address = listener.local_addr()?.to_string();

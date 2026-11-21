@@ -315,13 +315,22 @@ struct Outbound {
 }
 
 impl Outbound {
-    async fn send(self, max_frame_bytes: usize) -> RaftEvent {
-        let (request, kind) = wire::outbound(self.rpc_id, self.message);
-        let result = match self.address {
-            Some(address) => send_async(&address, &request, self.deadline, max_frame_bytes)
-                .await
-                .and_then(|reply| wire::decode_rpc(reply.response, kind)),
-            None => Err(TransportError::Connection(format!(
+    async fn send(self, max_frame_bytes: usize, snapshot_chunk_bytes: usize) -> RaftEvent {
+        let bounds = match &self.message {
+            RpcRequest::Snapshot(request) => {
+                wire::check_snapshot_chunk(request, snapshot_chunk_bytes)
+            }
+            _ => Ok(()),
+        };
+        let result = match (bounds, self.address) {
+            (Ok(()), Some(address)) => {
+                let (request, kind) = wire::outbound(self.rpc_id, self.message);
+                send_async(&address, &request, self.deadline, max_frame_bytes)
+                    .await
+                    .and_then(|reply| wire::decode_rpc(reply.response, kind))
+            }
+            (Err(reason), _) => Err(TransportError::InvalidFrame(reason)),
+            (Ok(()), None) => Err(TransportError::Connection(format!(
                 "no address for peer {}",
                 self.peer.as_ref()
             ))),
@@ -550,7 +559,7 @@ impl<C: EventCore> Actor<C> {
         let id = self.next_id;
         self.next_id = id.checked_add(1).ok_or(ActorError::IdExhausted)?;
         let (event, kind) = wire::inbound(inbound.request, id, self.logical_time(inbound.deadline));
-        if let Err(reason) = self.validate_client(&event) {
+        if let Err(reason) = self.validate_inbound(&event) {
             let _ = inbound.reply.send(wire::error(
                 ErrorCode::InvalidRequest,
                 reason,
@@ -593,7 +602,14 @@ impl<C: EventCore> Actor<C> {
         self.step(event)
     }
 
-    fn validate_client(&self, event: &RaftEvent) -> Result<(), String> {
+    fn validate_inbound(&self, event: &RaftEvent) -> Result<(), String> {
+        if let RaftEvent::RpcReceived {
+            message: RpcRequest::Snapshot(request),
+            ..
+        } = event
+        {
+            return wire::check_snapshot_chunk(request, self.config.limits.snapshot_chunk_bytes);
+        }
         let RaftEvent::ClientReceived { key, request, .. } = event else {
             return Ok(());
         };
@@ -875,8 +891,10 @@ impl<C: EventCore> Actor<C> {
                     "timer_generation": rpc.generation,
                 }),
             );
-            self.rpc_tasks
-                .spawn(rpc.send(self.config.limits.max_frame_bytes));
+            self.rpc_tasks.spawn(rpc.send(
+                self.config.limits.max_frame_bytes,
+                self.config.limits.snapshot_chunk_bytes,
+            ));
         }
     }
 

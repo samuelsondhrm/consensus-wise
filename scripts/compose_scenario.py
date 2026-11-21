@@ -53,14 +53,8 @@ class Compose:
         return self.direct_exchange(node, frame)
 
     def direct_read(self, node):
-        payload = json.dumps({
-            "version": 1, "id": self.project, "method": "execute",
-            "params": {
-                "client_id": self.project, "request_id": "100",
-                "command": {"single": {"get": {"key": "partition-probe"}}},
-            },
-        }).encode()
-        return self.direct_exchange(node, len(payload).to_bytes(4, "big") + payload)
+        frame = self.execute_frame(100, {"get": {"key": "partition-probe"}})
+        return self.direct_exchange(node, frame)
 
     def direct_exchange(self, node, frame):
         result = self.run_raw(
@@ -80,15 +74,18 @@ class Compose:
         return envelope
 
     def execute_frame(self, request_id, operation):
+        return self.frame("execute", {
+            "client_id": self.project,
+            "request_id": str(request_id),
+            "command": {"single": operation},
+        })
+
+    def frame(self, method, params):
         payload = json.dumps({
             "version": 1,
             "id": self.project,
-            "method": "execute",
-            "params": {
-                "client_id": self.project,
-                "request_id": str(request_id),
-                "command": {"single": operation},
-            },
+            "method": method,
+            "params": params,
         }).encode()
         return len(payload).to_bytes(4, "big") + payload
 
@@ -152,7 +149,7 @@ class Compose:
 
 
 @contextmanager
-def cluster(scenario):
+def cluster(scenario, *, extra_profiles=()):
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt
 
@@ -172,6 +169,7 @@ def cluster(scenario):
         raise
     finally:
         try:
-            compose.run("--profile", "tools", "down", "--volumes", "--remove-orphans")
+            profiles = [word for profile in ("tools", *extra_profiles) for word in ("--profile", profile)]
+            compose.run(*profiles, "down", "--volumes", "--remove-orphans")
         finally:
             signal.signal(signal.SIGTERM, previous)

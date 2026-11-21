@@ -1,0 +1,35 @@
+{
+  "cluster_id": "if3130-compose",
+  "node_id": "node-5",
+  "listen_address": "0.0.0.0:7000",
+  "advertise_address": "node-5:7000",
+  "data_dir": "/data",
+  "mode": "join",
+  "initial_configuration": {
+    "index": 0,
+    "voters": {
+      "node-1": "node-1:7000",
+      "node-2": "node-2:7000",
+      "node-3": "node-3:7000",
+      "node-4": "node-4:7000"
+    }
+  },
+  "limits": {
+    "max_frame_bytes": 1048576,
+    "max_command_bytes": 262144,
+    "max_transaction_operations": 256,
+    "snapshot_chunk_bytes": 131072,
+    "max_append_batch_bytes": 524288,
+    "actor_channel_capacity": 1024,
+    "max_pending_membership": 64,
+    "redirect_attempts": 5,
+    "snapshot_trigger_entries": 1000
+  },
+  "timing": {
+    "client_deadline_ms": 10000,
+    "heartbeat_ms": 200,
+    "election_min_ms": 900,
+    "election_max_ms": 1800,
+    "rpc_timeout_ms": 750
+  }
+}
