@@ -3,8 +3,9 @@
 The core implements durability-gated elections, log replication, commitment and
 committed-entry apply work (see `docs/storage.md`). The runtime actor connects the
 TCP adapter to core events, the storage worker and the KV state machine. Core
-authorizes reads and runtime waits for application before answering. Membership
-changes and snapshot transfer remain separate integration work.
+authorizes reads and runtime waits for application before answering. Core
+triggers snapshots and transfers them to lagging followers (see
+`docs/storage.md`). Membership changes remain separate integration work.
 
 ## Dependency direction
 
@@ -71,8 +72,8 @@ and status lookups propagate `LogError` rather than substituting a configuration
 
 Contract v1.1 (see decisions.md) specifies these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
-snapshot bytes. The actor can execute both effects and the worker can read
-chunks. Core staging and transfer are pending.
+snapshot bytes. ReadSnapshotChunk asks the worker for one chunk of at most
+`limits.snapshot_chunk_bytes` and returns SnapshotChunkRead to core.
 The filesystem backend validates the configured cluster and node identity
 against meta.json during WAL recovery. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and

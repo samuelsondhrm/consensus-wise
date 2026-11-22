@@ -157,6 +157,19 @@ impl Log {
         Ok(())
     }
 
+    /// Moves the boundary to a snapshot above the current one. The suffix is kept
+    /// only when it continues the snapshot, matching the storage WAL rule.
+    pub fn compact_to(&mut self, index: LogIndex, term: Term, configuration: Configuration) {
+        if self.matches(index, term) {
+            self.entries.retain(|entry| entry.index > index);
+        } else {
+            self.entries.clear();
+        }
+        self.boundary = index;
+        self.boundary_term = term;
+        self.boundary_configuration = configuration;
+    }
+
     /// First retained index holding `term`, scanning back from `from` while the
     /// term stays the same. Never returns an index at or below the boundary.
     #[must_use]

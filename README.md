@@ -29,8 +29,9 @@ The current implementation provides shared contracts, persistence-gated election
 transitions, durable log replication and committed writes/transactions, complete
 retry-result caching, deterministic simulation, memory/file WAL and snapshot
 storage, a TCP actor runtime, and a four-node Compose deployment. Read
-authority and runtime read serving are implemented. Membership changes and
-snapshot transfer remain incomplete.
+authority and runtime read serving are implemented, as are snapshot creation,
+log compaction and chunked snapshot transfer to lagging followers. Membership
+changes remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and

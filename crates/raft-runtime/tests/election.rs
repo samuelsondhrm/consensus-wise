@@ -43,6 +43,7 @@ fn config() -> Result<CoreConfig, raft_types::EmptyNodeId> {
             generation: TimerGeneration(1),
             deadline: LogicalTime(900),
         },
+        snapshot_trigger_entries: u64::MAX,
     })
 }
 

@@ -365,3 +365,63 @@ async fn worker_orders_wal_publication_and_chunk_reads_under_one_budget() -> Tes
     ));
     Ok(())
 }
+
+#[tokio::test]
+async fn chunk_reads_return_to_core_and_never_stall_snapshot_publication() -> TestResult {
+    let mut config = config()?;
+    config.limits.snapshot_chunk_bytes = 4;
+    let initial = config.initial_configuration.clone();
+    let bytes = serde_json::to_vec(&StateMachineSnapshot {
+        last_applied: LogIndex(1),
+        values: BTreeMap::new(),
+        dedup: Vec::new(),
+    })?;
+    let meta = snapshot_meta(LogIndex(1), Term(1), initial.clone(), &bytes);
+    let mut published = MemoryStorage::new(initial);
+    published.recover()?;
+    published.publish_snapshot(&meta, &bytes)?;
+    let (storage, _) = StorageWorker::start(4, move || Ok(published)).await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut actor = actor(config.clone(), storage, move |event| {
+        let _ = tx.send(event);
+        Vec::new()
+    });
+    let _ = actor.kv.apply(LogIndex(1), &LogPayload::Noop)?;
+    let _ = actor.kv.apply(LogIndex(2), &LogPayload::Noop)?;
+    // `dispatch` pops from the end: the read is queued first.
+    actor.dispatch(vec![
+        Effect::CreateSnapshot {
+            effect_id: EffectId(2),
+            through_index: LogIndex(2),
+            term: Term(1),
+            configuration: config.initial_configuration.clone(),
+        },
+        Effect::ReadSnapshotChunk {
+            effect_id: EffectId(1),
+            snapshot_id: meta.snapshot_id.clone(),
+            offset: 2,
+        },
+    ])?;
+    // The read still holds its worker slot; publication must not wait for it.
+    timeout(WAIT, actor.run_snapshot()).await??;
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::SnapshotPrepared {
+            effect_id: EffectId(2),
+            result: Ok(_),
+            ..
+        }
+    ));
+    let read = timeout(WAIT, actor.rpc_tasks.join_next())
+        .await?
+        .ok_or("missing chunk read")??;
+    assert_eq!(
+        read,
+        RaftEvent::SnapshotChunkRead {
+            effect_id: EffectId(1),
+            result: Ok(bytes.get(2..6).ok_or("short snapshot")?.to_vec()),
+        }
+    );
+    actor.storage.shutdown().await?;
+    Ok(())
+}

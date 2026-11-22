@@ -15,6 +15,8 @@ use crate::{
 pub struct CoreConfig {
     pub node_id: NodeId,
     pub election_timer: ElectionTimer,
+    /// Applied entries past the snapshot boundary that trigger `CreateSnapshot`.
+    pub snapshot_trigger_entries: u64,
 }
 
 #[derive(Debug)]
@@ -50,6 +52,44 @@ pub(crate) struct State {
     pub pending_reads: VecDeque<(LocalToken, ClientRequest)>,
     /// End indexes of committed batches awaiting ordered apply acknowledgements.
     pub apply_batches: VecDeque<LogIndex>,
+    /// The one create or install awaiting its storage completion.
+    pub snapshot_job: Option<SnapshotJob>,
+    /// Follower-side bytes of an incoming snapshot, received in order.
+    pub staging: Option<Staging>,
+    /// Leader-only outgoing snapshot per peer; rebuilt on every election win.
+    pub transfers: BTreeMap<NodeId, Transfer>,
+    /// Outstanding chunk reads and the peer each one is for.
+    pub chunk_reads: BTreeMap<EffectId, NodeId>,
+}
+
+#[derive(Debug)]
+pub(crate) enum SnapshotJob {
+    Create {
+        effect_id: EffectId,
+        through_index: LogIndex,
+        term: Term,
+    },
+    Install {
+        effect_id: EffectId,
+        rpc_id: RpcId,
+        meta: SnapshotMeta,
+        requests: BTreeMap<RequestKey, LogPayload>,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Staging {
+    pub meta: SnapshotMeta,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Transfer {
+    pub meta: SnapshotMeta,
+    /// Next byte the peer expects.
+    pub offset: u64,
+    /// A chunk read or snapshot RPC is outstanding.
+    pub busy: bool,
 }
 
 #[derive(Debug)]
@@ -94,6 +134,7 @@ pub(crate) enum RpcKind {
     Vote,
     Append,
     Read(ReadContext),
+    Snapshot,
 }
 
 #[derive(Debug)]
@@ -148,6 +189,10 @@ impl State {
             read_rounds: BTreeMap::new(),
             pending_reads: VecDeque::new(),
             apply_batches: VecDeque::new(),
+            snapshot_job: None,
+            staging: None,
+            transfers: BTreeMap::new(),
+            chunk_reads: BTreeMap::new(),
         })
     }
 

@@ -247,6 +247,12 @@ impl StorageWorker {
         }
     }
 
+    /// Accepted persists and publications whose completion is not yet received.
+    #[must_use]
+    pub fn pending_completions(&self) -> usize {
+        self.pending
+    }
+
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending + (self.capacity - self.read_slots.available_permits())

@@ -1,14 +1,17 @@
-use raft_storage::{MemoryStorage, Storage};
+use raft_storage::{MemoryStorage, SnapshotChunk, Storage, snapshot_meta};
 use raft_types::{
-    AppliedEntry, ApplyResult, ClientResponse, ClientResult, Effect, EffectId, LocalToken,
-    LogEntry, LogPayload, LogicalTime, Millis, NodeId, OperationResult, PersistBatch, RaftEvent,
-    Role, RpcId, RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind, TransportError,
-    VoteResponse,
+    AppliedEntry, ApplyResult, ClientResponse, ClientResult, DedupRecord, Effect, EffectId,
+    LocalToken, LogEntry, LogPayload, LogicalTime, Millis, NodeId, OperationResult, PersistBatch,
+    RaftEvent, Role, RpcId, RpcRequest, RpcResponse, StateMachineSnapshot, Term, TimerGeneration,
+    TimerKind, TransportError, VoteResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::engine::{Delivery, Simulator};
-use crate::support::{core, core_for, node, recovered};
+use crate::support::{core, core_for, core_with, node, recovered};
+
+/// Small enough that every snapshot in these tests spans several chunks.
+pub(crate) const SNAPSHOT_CHUNK_BYTES: usize = 256;
 
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -37,10 +40,23 @@ pub(crate) struct ElectionCluster {
     pub(crate) applied: BTreeMap<NodeId, Vec<LogEntry>>,
     pub(crate) replies: Vec<(NodeId, LocalToken, ClientResponse)>,
     pub(crate) isolated: BTreeSet<NodeId>,
+    snapshot_trigger_entries: u64,
+    /// Applied entries captured by each published snapshot ID.
+    snapshots: BTreeMap<String, Vec<LogEntry>>,
+    /// Drop the first accepted partial snapshot reply whose `next_offset` exceeds this.
+    pub(crate) drop_snapshot_reply_after: Option<u64>,
 }
 
 impl ElectionCluster {
     pub(crate) fn new(split: bool) -> TestResult<Self> {
+        Self::build(split, u64::MAX)
+    }
+
+    pub(crate) fn with_snapshots(snapshot_trigger_entries: u64) -> TestResult<Self> {
+        Self::build(false, snapshot_trigger_entries)
+    }
+
+    fn build(split: bool, snapshot_trigger_entries: u64) -> TestResult<Self> {
         let mut cluster = Self {
             sim: Simulator::default(),
             storage: BTreeMap::new(),
@@ -55,6 +71,9 @@ impl ElectionCluster {
             applied: BTreeMap::new(),
             replies: Vec::new(),
             isolated: BTreeSet::new(),
+            snapshot_trigger_entries,
+            snapshots: BTreeMap::new(),
+            drop_snapshot_reply_after: None,
         };
         for (id, deadline) in [
             ("n1", 900),
@@ -65,9 +84,10 @@ impl ElectionCluster {
             let id_node = node(id)?;
             let initial = recovered()?;
             let mut storage = MemoryStorage::new(initial.initial_configuration);
-            cluster
-                .sim
-                .add_node(id_node.clone(), core_for(id, storage.recover()?)?);
+            cluster.sim.add_node(
+                id_node.clone(),
+                core_with(id, storage.recover()?, snapshot_trigger_entries)?,
+            );
             cluster.storage.insert(id_node.clone(), storage);
             cluster.schedule(
                 id_node,
@@ -108,17 +128,23 @@ impl ElectionCluster {
     /// Crash a node, discard unsynced writes and its in-flight routes, then
     /// restart it from durable storage with a fresh state machine.
     pub(crate) fn restart(&mut self, id: &str, election_at: u64) -> TestResult {
+        self.crash(id)?;
         let id = node(id)?;
-        self.sim.remove_node(&id);
-        self.returns
-            .retain(|(owner, _), route| *owner != id && route.caller != id);
-        self.pending.retain(|(owner, _), _| *owner != id);
-        self.applied.remove(&id);
         let storage = self.storage.get_mut(&id).ok_or("storage missing")?;
         storage.crash();
         let recovered = storage.recover()?;
-        self.sim
-            .add_node(id.clone(), core_for(id.as_ref(), recovered)?);
+        // The state machine restarts from the recovered snapshot, if any.
+        if let Some(snapshot) = &recovered.snapshot {
+            let entries = self
+                .snapshots
+                .get(&snapshot.meta.snapshot_id)
+                .ok_or("recovered an unknown snapshot")?;
+            self.applied.insert(id.clone(), entries.clone());
+        }
+        self.sim.add_node(
+            id.clone(),
+            core_with(id.as_ref(), recovered, self.snapshot_trigger_entries)?,
+        );
         self.schedule(
             id,
             election_at,
@@ -128,6 +154,17 @@ impl ElectionCluster {
                 logical_time: LogicalTime(election_at),
             },
         )
+    }
+
+    /// Stop a node and drop its in-flight routes; `restart` brings it back.
+    pub(crate) fn crash(&mut self, id: &str) -> TestResult {
+        let id = node(id)?;
+        self.sim.remove_node(&id);
+        self.returns
+            .retain(|(owner, _), route| *owner != id && route.caller != id);
+        self.pending.retain(|(owner, _), _| *owner != id);
+        self.applied.remove(&id);
+        Ok(())
     }
 
     pub(crate) fn status(&self, id: &str) -> TestResult<raft_types::CoreStatus> {
@@ -157,8 +194,14 @@ impl ElectionCluster {
         let effects = self.sim.step().ok_or("event queue exhausted")?;
         let delivery = self.sim.trace.last().ok_or("delivery missing")?.0.clone();
         let owner = delivery.node_id;
-        let now = self.sim.now().0;
         self.record_delivery(&owner, delivery.event)?;
+        self.run_effects(&owner, effects)?;
+        self.check_leaders()
+    }
+
+    fn run_effects(&mut self, owner: &NodeId, effects: Vec<Effect>) -> TestResult {
+        let owner = owner.clone();
+        let now = self.sim.now().0;
         for effect in effects {
             match effect {
                 Effect::Persist { effect_id, batch } => {
@@ -237,10 +280,121 @@ impl ElectionCluster {
                 Effect::StopNode { reason } => {
                     return Err(format!("node {owner:?} stopped: {reason}").into());
                 }
+                effect @ (Effect::CreateSnapshot { .. }
+                | Effect::InstallSnapshot { .. }
+                | Effect::ReadSnapshotChunk { .. }) => self.snapshot_effect(&owner, effect, now)?,
                 other => return Err(format!("unexpected election effect: {other:?}").into()),
             }
         }
-        self.check_leaders()
+        Ok(())
+    }
+
+    fn snapshot_effect(&mut self, owner: &NodeId, effect: Effect, now: u64) -> TestResult {
+        let owner = owner.clone();
+        match effect {
+            Effect::CreateSnapshot {
+                effect_id,
+                through_index,
+                term,
+                configuration,
+            } => self.create_snapshot(&owner, effect_id, through_index, term, configuration)?,
+            Effect::InstallSnapshot {
+                effect_id,
+                meta,
+                bytes,
+            } => {
+                let storage = self.storage.get_mut(&owner).ok_or("storage missing")?;
+                let result = storage.publish_snapshot(&meta, &bytes);
+                if result.is_ok() {
+                    let entries = self
+                        .snapshots
+                        .get(&meta.snapshot_id)
+                        .ok_or("installed an unknown snapshot")?;
+                    self.applied.insert(owner.clone(), entries.clone());
+                }
+                self.complete_now(
+                    &owner,
+                    RaftEvent::SnapshotInstalled {
+                        effect_id,
+                        metadata: meta,
+                        result,
+                    },
+                )?;
+            }
+            Effect::ReadSnapshotChunk {
+                effect_id,
+                snapshot_id,
+                offset,
+            } => {
+                let storage = self.storage.get_mut(&owner).ok_or("storage missing")?;
+                let result = storage.read_snapshot(&SnapshotChunk {
+                    id: snapshot_id,
+                    offset,
+                    max_bytes: SNAPSHOT_CHUNK_BYTES,
+                });
+                self.schedule(
+                    owner.clone(),
+                    now + 1,
+                    RaftEvent::SnapshotChunkRead { effect_id, result },
+                )?;
+            }
+            other => return Err(format!("not a snapshot effect: {other:?}").into()),
+        }
+        Ok(())
+    }
+
+    /// Captures the applied entries the way the runtime captures its KV.
+    fn create_snapshot(
+        &mut self,
+        owner: &NodeId,
+        effect_id: EffectId,
+        through_index: raft_types::LogIndex,
+        term: Term,
+        configuration: raft_types::Configuration,
+    ) -> TestResult {
+        let entries = self.applied.get(owner).cloned().unwrap_or_default();
+        if entries.last().map(|entry| entry.index) != Some(through_index) {
+            return Err(
+                format!("{owner:?} snapshot at {through_index:?} is not the applied end").into(),
+            );
+        }
+        let dedup = entries
+            .iter()
+            .filter_map(|entry| match &entry.payload {
+                LogPayload::Client { key, .. } => Some(DedupRecord {
+                    key: key.clone(),
+                    payload: entry.payload.clone(),
+                    result: ApplyResult::Client(ClientResult::Single(OperationResult::Ok {})),
+                }),
+                _ => None,
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&StateMachineSnapshot {
+            last_applied: through_index,
+            values: BTreeMap::new(),
+            dedup,
+        })?;
+        let meta = snapshot_meta(through_index, term, configuration, &bytes);
+        let storage = self.storage.get_mut(owner).ok_or("storage missing")?;
+        let result = storage.publish_snapshot(&meta, &bytes);
+        self.snapshots.insert(meta.snapshot_id.clone(), entries);
+        self.complete_now(
+            owner,
+            RaftEvent::SnapshotPrepared {
+                effect_id,
+                metadata: meta,
+                result,
+            },
+        )
+    }
+
+    /// Snapshot completions reach core before any other event, as in the runtime.
+    fn complete_now(&mut self, owner: &NodeId, event: RaftEvent) -> TestResult {
+        let effects = self
+            .sim
+            .deliver_now(owner.clone(), event)
+            .ok_or("snapshot owner missing")?;
+        self.run_effects(owner, effects)
     }
 
     /// Records applied entries in order and reports placeholder results back.
@@ -346,12 +500,11 @@ impl ElectionCluster {
                     && request.candidate_id == *owner,
                 "vote sent before self-vote ACK",
             )?,
-            RpcRequest::Append(_) => self.check(
+            RpcRequest::Append(_) | RpcRequest::Snapshot(_) => self.check(
                 self.acknowledged_noops
                     .contains(&(owner.clone(), route.term)),
-                "heartbeat sent before no-op ACK",
+                "replication sent before no-op ACK",
             )?,
-            RpcRequest::Snapshot(_) => return Err("unexpected snapshot request".into()),
         }
         if self.sim.node(&peer).is_none() || !self.connected(owner, &peer) {
             return self.time_out(peer, route);
@@ -403,6 +556,16 @@ impl ElectionCluster {
         }
         if self.sim.node(&route.caller).is_none() {
             return Ok(());
+        }
+        if let RpcResponse::Snapshot(reply) = &response
+            && reply.accepted
+            && !reply.installed
+            && self
+                .drop_snapshot_reply_after
+                .is_some_and(|after| reply.next_offset > after)
+        {
+            self.drop_snapshot_reply_after = None;
+            return self.time_out(owner.clone(), route);
         }
         if !self.connected(owner, &route.caller) {
             return self.time_out(owner.clone(), route);
