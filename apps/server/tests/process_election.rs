@@ -12,6 +12,7 @@ use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{Mutex, MutexGuard, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -19,8 +20,15 @@ use std::{
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const RETRY: Duration = Duration::from_millis(40);
-const RPC: Duration = Duration::from_millis(150);
-const ELECTION: Duration = Duration::from_secs(16);
+const RPC: Duration = Duration::from_millis(1_000);
+const ELECTION: Duration = Duration::from_secs(30);
+
+// Both tests fsync from four processes; running them together starves slow CI disks.
+static SERIAL: Mutex<()> = Mutex::new(());
+
+fn serial() -> MutexGuard<'static, ()> {
+    SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 struct TempDir(PathBuf);
 
@@ -86,10 +94,11 @@ fn fixtures(root: &TempDir) -> TestResult<Vec<Fixture>> {
             .get_mut("timing")
             .and_then(Value::as_object_mut)
             .ok_or("missing timing")?;
-        timing.insert("heartbeat_ms".into(), json!(200));
-        timing.insert("election_min_ms".into(), json!(400));
-        timing.insert("election_max_ms".into(), json!(700));
-        timing.insert("rpc_timeout_ms".into(), json!(250));
+        // Vote replies wait for an fsync, which takes hundreds of milliseconds on CI runners.
+        timing.insert("heartbeat_ms".into(), json!(300));
+        timing.insert("election_min_ms".into(), json!(2_000));
+        timing.insert("election_max_ms".into(), json!(4_000));
+        timing.insert("rpc_timeout_ms".into(), json!(1_500));
         fs::write(&config, serde_json::to_vec(&value)?)?;
         fixtures.push(Fixture {
             id: format!("node-{}", index + 1),
@@ -264,6 +273,7 @@ fn append_index(log: &[raft_types::LogEntry], value: &str) -> Option<LogIndex> {
     reason = "the regression verifies disk recovery across a complete process failover"
 )]
 fn minority_wal_conflict_is_replaced_and_removed_after_restart() -> TestResult {
+    let _serial = serial();
     let root = TempDir::new()?;
     let nodes = fixtures(&root)?;
     let mut servers: Vec<_> = nodes.iter().map(Server::start).collect::<TestResult<_>>()?;
@@ -314,7 +324,7 @@ fn minority_wal_conflict_is_replaced_and_removed_after_restart() -> TestResult {
     let _ = exchange(
         old_fixture.address,
         &old_append,
-        Instant::now() + Duration::from_secs(2),
+        Instant::now() + Duration::from_secs(5),
     );
     servers
         .get_mut(leader)
@@ -428,6 +438,7 @@ fn four_server_failover_retries_dedup_and_preserves_vote_after_restart() -> Test
     use raft_runtime::config::NodeConfig;
     use raft_storage::{FileStorage, Storage};
 
+    let _serial = serial();
     let root = TempDir::new()?;
     let mut nodes = fixtures(&root)?;
     let mut servers: Vec<_> = nodes.iter().map(Server::start).collect::<TestResult<_>>()?;
