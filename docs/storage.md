@@ -243,7 +243,9 @@ persistence error is fail-stop. Snapshot validation failures are `InvalidBatch`
 and do not publish; storage I/O and corruption errors remain fatal. Snapshot
 publication, manifest/hash validation, WAL checkpointing,
 compaction and chunk reads are provided by the storage backends. Snapshot effects
-run one at a time; their completion reaches core before any other event.
+run one at a time; their completion reaches core before any other event. When
+chunk reads hold every worker slot, the actor keeps the snapshot job, submits
+earlier deferred persists first and publishes once a slot frees.
 
 ## Snapshot transfer
 
