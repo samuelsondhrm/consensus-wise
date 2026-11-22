@@ -758,6 +758,16 @@ impl RaftCore {
         {
             return Ok(vec![timer]);
         }
+        // Wait out a slow self-vote fsync: a new term would discard it and never request votes.
+        if self.state.role == Role::Candidate
+            && self.state.pending.values().any(|pending| {
+                matches!(pending.action, Continuation::Campaign)
+                    && pending.term == self.state.hard.current_term
+                    && pending.epoch == self.state.epoch
+            })
+        {
+            return Ok(vec![timer]);
+        }
         let term = Term(
             self.state
                 .hard

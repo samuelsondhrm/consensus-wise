@@ -761,3 +761,19 @@ fn snapshot_higher_term_is_durably_rejected_without_installation() -> TestResult
     assert!(ack(&mut core, &effects, 0)?.iter().any(|e| matches!(e, Effect::ReplyRpc { response: raft_types::RpcResponse::Snapshot(r), .. } if !r.accepted && !r.installed)));
     Ok(())
 }
+
+#[test]
+fn slow_self_vote_persist_delays_the_next_campaign() -> TestResult {
+    let (mut core, _) = setup()?;
+    let first = core.step(timeout(1, 10));
+    let generation = selection(&first)?;
+    select(&mut core, generation, 10, 100);
+    // The self-vote fsync is still in flight when the next timeout fires.
+    let second = core.step(timeout(generation.0, 110));
+    assert_eq!(core.status()?.term, raft_types::Term(1));
+    assert!(persist(&second).is_err());
+    let requests = ack(&mut core, &first, 0)?;
+    assert!(requests.iter().any(|e| matches!(e,
+        Effect::SendRpc { message: RpcRequest::Vote(v), .. } if v.term == raft_types::Term(1))));
+    Ok(())
+}
