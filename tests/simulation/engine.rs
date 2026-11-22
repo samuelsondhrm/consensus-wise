@@ -58,6 +58,19 @@ impl Simulator {
         Ok(())
     }
 
+    /// Steps a node now, ahead of queued deliveries, like the runtime's
+    /// synchronous snapshot completions.
+    pub fn deliver_now(&mut self, node_id: NodeId, event: RaftEvent) -> Option<Vec<Effect>> {
+        let effects = self.nodes.get_mut(&node_id)?.step(event.clone());
+        let delivery = Delivery {
+            at: self.now,
+            node_id,
+            event,
+        };
+        self.trace.push((delivery, effects.clone()));
+        Some(effects)
+    }
+
     pub fn step(&mut self) -> Option<Vec<Effect>> {
         let mut entry = self.queue.first_entry()?;
         let delivery = entry.get_mut().pop_front()?;
