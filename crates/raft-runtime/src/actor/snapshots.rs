@@ -1,10 +1,11 @@
 use super::{Actor, ActorError, EventCore, log_storage_completion};
 use crate::storage_worker::{SnapshotPublication, SnapshotSubmission};
 use kv_state_machine::{KvStateMachine, StateMachine};
-use raft_storage::{snapshot_meta, verify_snapshot};
+use raft_storage::{SnapshotChunk, snapshot_meta, verify_snapshot};
 use raft_types::{
     Configuration, Effect, EffectId, LogIndex, RaftEvent, SnapshotMeta, StorageError, Term,
 };
+use tokio::sync::mpsc::error::TrySendError;
 
 pub(super) struct QueuedSnapshot {
     job: SnapshotJob,
@@ -125,6 +126,38 @@ fn restore(
 }
 
 impl<C: EventCore> Actor<C> {
+    /// Reads behind earlier storage commands; the result returns as an RPC-task event.
+    /// Returns core effects when the read cannot be queued.
+    pub(super) fn read_snapshot_chunk(
+        &mut self,
+        effect_id: EffectId,
+        snapshot_id: String,
+        offset: u64,
+    ) -> Result<Vec<Effect>, ActorError> {
+        let chunk = SnapshotChunk {
+            id: snapshot_id,
+            offset,
+            max_bytes: self.config.limits.snapshot_chunk_bytes,
+        };
+        match self.storage.try_read_snapshot(chunk) {
+            Ok(read) => {
+                self.rpc_tasks.spawn(async move {
+                    RaftEvent::SnapshotChunkRead {
+                        effect_id,
+                        result: read.await,
+                    }
+                });
+                Ok(Vec::new())
+            }
+            // Recoverable for core: the transfer restarts on a later heartbeat.
+            Err(TrySendError::Full(_)) => Ok(self.core.step(RaftEvent::SnapshotChunkRead {
+                effect_id,
+                result: Err(StorageError::Unsupported("snapshot read queue full")),
+            })),
+            Err(TrySendError::Closed(_)) => Err(ActorError::WorkerDisconnected),
+        }
+    }
+
     pub(super) fn queue_snapshot(
         &mut self,
         job: SnapshotJob,
@@ -141,7 +174,8 @@ impl<C: EventCore> Actor<C> {
         // Process earlier persist receipts and any work they authorize before
         // changing the durable snapshot boundary.
         self.flush_storage()?;
-        if self.storage.pending() > 0 {
+        // Chunk reads complete through their own tasks, not this queue.
+        if self.storage.pending_completions() > 0 {
             let completion = self.storage.next_completion().await?;
             return self.on_storage_completion(completion);
         }
@@ -160,12 +194,8 @@ impl<C: EventCore> Actor<C> {
                 self.storage
                     .try_publish_snapshot(submission)
                     .map_err(|error| match error {
-                        tokio::sync::mpsc::error::TrySendError::Closed(_) => {
-                            ActorError::WorkerDisconnected
-                        }
-                        tokio::sync::mpsc::error::TrySendError::Full(_) => {
-                            ActorError::Capacity("snapshot publication")
-                        }
+                        TrySendError::Closed(_) => ActorError::WorkerDisconnected,
+                        TrySendError::Full(_) => ActorError::Capacity("snapshot publication"),
                     })?;
                 let event = self
                     .storage

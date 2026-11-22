@@ -60,6 +60,11 @@ pub enum RaftEvent {
         metadata: SnapshotMeta,
         result: Result<SnapshotReceipt, StorageError>,
     },
+    /// Raw bytes for a `ReadSnapshotChunk`; empty only at the end of the snapshot.
+    SnapshotChunkRead {
+        effect_id: EffectId,
+        result: Result<Vec<u8>, StorageError>,
+    },
     ClientExpired {
         local_token: LocalToken,
     },
@@ -121,6 +126,13 @@ pub enum Effect {
         effect_id: EffectId,
         meta: SnapshotMeta,
         bytes: Vec<u8>,
+    },
+    /// Read up to the runtime's chunk limit of the published snapshot at
+    /// `offset` and return `SnapshotChunkRead`.
+    ReadSnapshotChunk {
+        effect_id: EffectId,
+        snapshot_id: String,
+        offset: u64,
     },
     EmitEvent {
         structured_fields: StructuredEvent,
