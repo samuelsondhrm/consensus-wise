@@ -19,6 +19,7 @@ The server starts a worker with its identity-checked, locked disk backend.
 | `next_completion().await` | Receive the next ordered `Persisted`, `SnapshotPrepared`, or `SnapshotInstalled`, or report an unexpected disconnect with incomplete work |
 | `pending()` | Count accepted commands including completed results that have yet to be consumed |
 | `pending_completions()` | Count accepted persists and publications whose completion has not been received; excludes chunk reads |
+| `read_released().await` | Wait until a chunk read frees its budget slot; returns at once when a slot is free |
 | `shutdown().await` | Close ingress, drain remaining events in order and join the thread; return those events to the caller |
 
 The opening factory must be `Send + 'static`; the storage it constructs only

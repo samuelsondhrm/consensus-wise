@@ -253,6 +253,12 @@ impl StorageWorker {
         self.pending
     }
 
+    /// Resolves once a chunk read releases its budget slot, or at once if a slot is free.
+    pub async fn read_released(&self) {
+        // The semaphore is never closed while the worker exists.
+        let _ = self.read_slots.acquire().await;
+    }
+
     #[must_use]
     pub fn pending(&self) -> usize {
         self.pending + (self.capacity - self.read_slots.available_permits())

@@ -179,6 +179,11 @@ impl<C: EventCore> Actor<C> {
             let completion = self.storage.next_completion().await?;
             return self.on_storage_completion(completion);
         }
+        // Chunk reads hold every slot; earlier persists go first once one frees.
+        if !self.persists.is_empty() {
+            self.storage.read_released().await;
+            return Ok(());
+        }
 
         let Some(QueuedSnapshot { job, mut following }) = self.snapshot.take() else {
             return Ok(());
@@ -191,12 +196,23 @@ impl<C: EventCore> Actor<C> {
             } => {
                 let id = submission.effect_id;
                 let publication = submission.publication;
-                self.storage
-                    .try_publish_snapshot(submission)
-                    .map_err(|error| match error {
-                        TrySendError::Closed(_) => ActorError::WorkerDisconnected,
-                        TrySendError::Full(_) => ActorError::Capacity("snapshot publication"),
-                    })?;
+                let mut submission = submission;
+                loop {
+                    match self.storage.try_publish_snapshot(submission) {
+                        Ok(()) => break,
+                        // Only chunk reads can hold slots here; no persist is queued meanwhile.
+                        Err(TrySendError::Full(returned))
+                            if self.storage.pending() > self.storage.pending_completions() =>
+                        {
+                            self.storage.read_released().await;
+                            submission = *returned;
+                        }
+                        Err(TrySendError::Full(_)) => {
+                            return Err(ActorError::Capacity("snapshot publication"));
+                        }
+                        Err(TrySendError::Closed(_)) => return Err(ActorError::WorkerDisconnected),
+                    }
+                }
                 let event = self
                     .storage
                     .next_completion()

@@ -425,3 +425,149 @@ async fn chunk_reads_return_to_core_and_never_stall_snapshot_publication() -> Te
     actor.storage.shutdown().await?;
     Ok(())
 }
+
+/// Memory storage whose chunk reads wait for the test to release them.
+struct GatedReads {
+    storage: MemoryStorage,
+    gate: std::sync::mpsc::Receiver<()>,
+}
+
+impl Storage for GatedReads {
+    fn recover(&mut self) -> Result<RecoveredState, StorageError> {
+        self.storage.recover()
+    }
+
+    fn persist(&mut self, batch: &PersistBatch) -> Result<StorageReceipt, StorageError> {
+        self.storage.persist(batch)
+    }
+
+    fn publish_snapshot(
+        &mut self,
+        meta: &SnapshotMeta,
+        bytes: &[u8],
+    ) -> Result<SnapshotReceipt, StorageError> {
+        self.storage.publish_snapshot(meta, bytes)
+    }
+
+    fn read_snapshot(&mut self, chunk: &SnapshotChunk) -> Result<Vec<u8>, StorageError> {
+        self.gate
+            .recv()
+            .map_err(|_| StorageError::Io("read gate closed".into()))?;
+        self.storage.read_snapshot(chunk)
+    }
+}
+
+fn persist(id: u64, index: u64) -> Effect {
+    Effect::Persist {
+        effect_id: EffectId(id),
+        batch: PersistBatch {
+            effect_id: EffectId(id),
+            hard_state: None,
+            truncate_from: None,
+            entries: vec![LogEntry {
+                index: LogIndex(index),
+                term: Term(1),
+                payload: LogPayload::Noop,
+            }],
+        },
+    }
+}
+
+#[tokio::test]
+async fn publication_waits_for_a_held_read_slot_and_keeps_persist_order() -> TestResult {
+    let mut config = config()?;
+    config.limits.actor_channel_capacity = 1;
+    let initial = config.initial_configuration.clone();
+    let state = |index| {
+        serde_json::to_vec(&StateMachineSnapshot {
+            last_applied: LogIndex(index),
+            values: BTreeMap::new(),
+            dedup: Vec::new(),
+        })
+    };
+    let first = state(1)?;
+    let meta = snapshot_meta(LogIndex(1), Term(1), initial.clone(), &first);
+    let mut published = MemoryStorage::new(initial.clone());
+    published.recover()?;
+    published.publish_snapshot(&meta, &first)?;
+    let (release, gate) = std::sync::mpsc::channel();
+    let (storage, _) = StorageWorker::start(1, move || {
+        Ok(GatedReads {
+            storage: published,
+            gate,
+        })
+    })
+    .await?;
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let mut actor = actor(config, storage, move |event| {
+        let _ = tx.send(event);
+        Vec::new()
+    });
+    let _ = actor.kv.apply(LogIndex(1), &LogPayload::Noop)?;
+    let _ = actor.kv.apply(LogIndex(2), &LogPayload::Noop)?;
+    // `dispatch` pops from the end: read, persist 2, create at 2, persist 3.
+    actor.dispatch(vec![
+        persist(4, 3),
+        Effect::CreateSnapshot {
+            effect_id: EffectId(3),
+            through_index: LogIndex(2),
+            term: Term(1),
+            configuration: initial,
+        },
+        persist(2, 2),
+        Effect::ReadSnapshotChunk {
+            effect_id: EffectId(1),
+            snapshot_id: meta.snapshot_id.clone(),
+            offset: 0,
+        },
+    ])?;
+    // The read holds the only slot, so persist 2 is deferred behind it.
+    assert_eq!(actor.persists.len(), 1);
+    let run = async {
+        while actor.snapshot.is_some() {
+            actor.run_snapshot().await?;
+        }
+        Ok::<_, ActorError>(())
+    };
+    let unblock = async {
+        tokio::task::yield_now().await;
+        release.send(())
+    };
+    let (ran, released) = timeout(WAIT, async { tokio::join!(run, unblock) }).await?;
+    ran?;
+    released?;
+
+    let mut order = Vec::new();
+    while order.len() < 3 {
+        order.push(match next(&mut events).await? {
+            RaftEvent::Persisted {
+                effect_id,
+                result: Ok(_),
+            } => format!("persisted {}", effect_id.0),
+            RaftEvent::SnapshotPrepared {
+                effect_id,
+                result: Ok(_),
+                ..
+            } => format!("prepared {}", effect_id.0),
+            other => return Err(format!("unexpected event {other:?}").into()),
+        });
+        if order.len() == 2 {
+            // Persist 3 follows the snapshot and completes through the normal loop.
+            let completion = actor.storage.next_completion().await?;
+            actor.on_storage_completion(completion)?;
+        }
+    }
+    assert_eq!(order, ["persisted 2", "prepared 3", "persisted 4"]);
+    let read = timeout(WAIT, actor.rpc_tasks.join_next())
+        .await?
+        .ok_or("missing chunk read")??;
+    assert_eq!(
+        read,
+        RaftEvent::SnapshotChunkRead {
+            effect_id: EffectId(1),
+            result: Ok(first),
+        }
+    );
+    actor.storage.shutdown().await?;
+    Ok(())
+}
