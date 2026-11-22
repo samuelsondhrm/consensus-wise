@@ -1,9 +1,11 @@
 //! Pure elections, log replication, commitment and committed-entry apply work.
 //! Leaders propose client writes and transactions once their no-op is durable;
+mod base64;
 pub mod election;
 pub mod log;
 pub mod membership;
 pub mod replication;
+mod snapshot;
 pub mod state;
 
 pub use raft_types::{CoreStatus, Effect, RaftEvent};
@@ -249,8 +251,19 @@ impl RaftCore {
                 ..
             } => self.client_received(local_token, &key, request),
             RaftEvent::ClientExpired { local_token } => self.expire_client(local_token),
-            RaftEvent::SnapshotPrepared { result, .. }
-            | RaftEvent::SnapshotInstalled { result, .. } => snapshot_completion(result),
+            RaftEvent::SnapshotPrepared {
+                effect_id,
+                metadata,
+                result,
+            } => self.snapshot_prepared(effect_id, metadata, result),
+            RaftEvent::SnapshotInstalled {
+                effect_id,
+                metadata,
+                result,
+            } => self.snapshot_installed(effect_id, &metadata, result),
+            RaftEvent::SnapshotChunkRead { effect_id, result } => {
+                self.chunk_read(effect_id, result)
+            }
             RaftEvent::Applied {
                 through_index,
                 results,
@@ -524,6 +537,7 @@ impl RaftCore {
                 response,
             });
         }
+        effects.extend(self.maybe_snapshot()?);
         Ok(effects)
     }
 
@@ -599,8 +613,7 @@ impl RaftCore {
         let batch =
             match replication::next_batch(&self.state.log, progress.next_index, MAX_APPEND_BYTES) {
                 Ok(batch) => batch,
-                // shortcut: compacted peers wait for snapshot transfer support before core compaction is enabled.
-                Err(LogError::Compacted(_)) => return Ok(vec![]),
+                Err(LogError::Compacted(_)) => return self.send_snapshot(peer),
                 Err(error) => return Err(error.to_string()),
             };
         let message = RpcRequest::Append(raft_types::AppendRequest {
@@ -705,6 +718,13 @@ impl RaftCore {
         truncate_from: Option<LogIndex>,
         entries: Vec<raft_types::LogEntry>,
     ) -> Result<Effect, String> {
+        if matches!(
+            self.state.snapshot_job,
+            Some(state::SnapshotJob::Install { .. })
+        ) {
+            // The runtime delivers SnapshotInstalled before any other event.
+            return Err("log write requested while a snapshot install is pending".into());
+        }
         let id = EffectId(self.id()?);
         self.state.pending.insert(
             id,
@@ -889,6 +909,8 @@ impl RaftCore {
             .into_iter()
             .map(|peer| (peer, Progress::new(last)))
             .collect();
+        self.state.transfers.clear();
+        self.state.chunk_reads.clear();
         let entry = raft_types::LogEntry {
             index,
             term: self.state.hard.current_term,
@@ -1034,17 +1056,27 @@ impl RaftCore {
             }
             RpcRequest::Snapshot(req) => {
                 let changed = self.observe_term(req.term)?;
-                self.reply(
-                    rpc_id,
-                    RpcResponse::Snapshot(InstallSnapshotResponse {
-                        term: self.state.hard.current_term,
-                        accepted: false,
-                        next_offset: 0,
-                        installed: false,
-                    }),
-                    changed,
-                    self.state.commit_index,
-                )
+                if req.term != self.state.hard.current_term || from != &req.leader_id {
+                    return self.reply(
+                        rpc_id,
+                        RpcResponse::Snapshot(InstallSnapshotResponse {
+                            term: self.state.hard.current_term,
+                            accepted: false,
+                            next_offset: 0,
+                            installed: false,
+                        }),
+                        changed,
+                        self.state.commit_index,
+                    );
+                }
+                if self.state.role != Role::Follower {
+                    self.advance_epoch()?;
+                }
+                self.state.role = Role::Follower;
+                self.state.leader = Some(req.leader_id.clone());
+                let mut effects = vec![self.reset_timer()?];
+                effects.extend(self.snapshot_chunk(rpc_id, *req, changed)?);
+                Ok(effects)
             }
         }
     }
@@ -1130,6 +1162,7 @@ impl RaftCore {
             {
                 Some(r.term)
             }
+            Ok(RpcResponse::Snapshot(r)) if rpc.kind == RpcKind::Snapshot => Some(r.term),
             Err(_) => None,
             _ => return Ok(vec![]),
         };
@@ -1162,6 +1195,13 @@ impl RaftCore {
         {
             return self.append_completed(rpc_id, peer, result);
         }
+        if kind == RpcKind::Snapshot
+            && self.state.role == Role::Leader
+            && sent == self.state.hard.current_term
+            && generation == self.state.epoch
+        {
+            return self.snapshot_completed(peer, result);
+        }
         if let RpcKind::Read(context) = kind
             && self.state.role == Role::Leader
             && sent == self.state.hard.current_term
@@ -1186,7 +1226,7 @@ fn is_read(command: &ClientCommand) -> bool {
 fn snapshot_completion(
     result: Result<raft_types::SnapshotReceipt, raft_types::StorageError>,
 ) -> Decisions {
-    // Snapshot execution is unavailable, so completions cannot advance any boundary.
+    // Untracked completions cannot move any boundary.
     match result {
         Err(raft_types::StorageError::Io(error) | raft_types::StorageError::Corruption(error)) => {
             Err(error)
@@ -1223,6 +1263,7 @@ mod overflow_tests {
                     generation: TimerGeneration(1),
                     deadline: LogicalTime(10),
                 },
+                snapshot_trigger_entries: u64::MAX,
             },
         )?)
     }
@@ -1364,6 +1405,7 @@ mod read_authority_tests {
                     generation: TimerGeneration(1),
                     deadline: LogicalTime(10),
                 },
+                snapshot_trigger_entries: u64::MAX,
             },
         )
         .map_err(|error| error.to_string())?;

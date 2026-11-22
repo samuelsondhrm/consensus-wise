@@ -112,6 +112,11 @@ pub struct KvStateMachine {
 }
 
 impl KvStateMachine {
+    #[must_use]
+    pub fn last_applied(&self) -> LogIndex {
+        self.last_applied
+    }
+
     fn get(&self, key: &str) -> String {
         self.values.get(key).cloned().unwrap_or_default()
     }

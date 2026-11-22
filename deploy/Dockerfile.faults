@@ -1,0 +1,4 @@
+FROM debian:trixie-slim
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends iptables iproute2 iputils-ping netcat-openbsd \
+    && rm -rf /var/lib/apt/lists/*

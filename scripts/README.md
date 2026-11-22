@@ -4,6 +4,60 @@ Run `./scripts/check.sh` for the same formatting, compilation, Clippy, test and
 build checks used by CI. The script locates the repository root automatically
 and stops at the first failure. It requires the pinned Rust toolchain.
 
-## Operational scripts (PIC4)
+## Compose integration
 
-Add demo, partition and network-impairment scripts here. Verify the official impairment command before implementation and provide cleanup. Normal restart must preserve node data.
+Build the image and run the integration scenario from the repository root.
+
+```sh
+docker compose -f deploy/compose.yaml build node-1
+python3 scripts/compose_failover.py
+python3 scripts/compose_kv.py
+```
+
+The failover script creates its own Compose project and volumes, checks a real CLI
+redirect, stops the current leader with SIGKILL, and waits for a quorum-backed
+write by the replacement leader. It checks the returning node's apply index
+and the voter configuration from actor logs. Failures include recent node logs
+and request identities. The KV script uses separate simultaneous CLI sessions,
+checks all six operations and diagnostics after quorum authority, and disconnects before reading a
+reply. It waits for the original append to apply, retries its identity, then
+checks that the value changed once. Each script removes its disposable project
+and volumes.
+
+Run the network scenario with the separate fault-tool image.
+
+```sh
+docker build -f deploy/Dockerfile.faults -t consensus-wise-faults:local .
+python3 scripts/compose_partition.py
+```
+
+The partition test borrows each disposable node's Linux network namespace
+and grants `NET_ADMIN` only to short-lived tooling containers. It checks
+individual TCP paths before verifying 2+2 and 3+1 write behavior, removes
+its rules, and verifies all replicas apply new writes after healing.
+The scenarios verify that minority nodes cannot complete standalone reads
+and that the majority confirms reads through the same core authority gate.
+
+For impairment rehearsal, use the same fault-tool image and provide a JSON
+profile with a `source` string and `arguments` array. The array contains the
+individual tokens that follow `netem` in the verified course command.
+The official arguments still need to be transcribed from the PDF or Q&A.
+
+```sh
+python3 scripts/compose_netem.py --project consensus-wise on --profile-file /path/to/profile.json
+python3 scripts/compose_netem.py --project consensus-wise off
+```
+
+The command resolves each node's inter-node interface and measures ping
+latency before and after applying the profile. It refuses to replace an
+existing configured root qdisc and removes only the qdisc it installed.
+Keep all four nodes running while you apply or remove the profile.
+
+## GitLab runner
+
+The workspace job always runs `./scripts/check.sh`. Enable the image job
+with the `RAFT_DOCKER_CI=1` CI variable once a runner tagged `linux` and
+`docker` exposes a working Docker daemon to jobs. It renders Compose and
+builds the local image. Run the network scenario locally or on a Docker
+runner configured for its network namespace and capability requirements.
+[GitLab Docker builds](https://docs.gitlab.com/ci/docker/using_docker_build/)

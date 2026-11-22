@@ -25,11 +25,14 @@ The intended system follows these specifications:
 | Transactions         | Atomic operation batches and request deduplication for safe retries                                    |
 | Deployment           | Docker Compose, with Portainer CE and Dozzle for local operations                                      |
 
-The TCP service supports quorum-confirmed reads, durable writes and atomic
-transactions. Retrying a write or transaction with the same request key and
-command returns its original result. Memory and file storage support WAL recovery
-and snapshot storage. Membership changes and runtime snapshot creation and transfer
-remain incomplete. A [four-node Compose setup](deploy/compose.yaml) is available.
+The current implementation provides shared contracts, persistence-gated election
+transitions, durable log replication and committed writes/transactions, complete
+retry-result caching, deterministic simulation, memory/file WAL and snapshot
+storage, a TCP actor runtime, and a four-node Compose deployment. Standalone
+reads are confirmed by a fresh quorum, and retrying a write or transaction with
+the same request key and command returns its original result. Snapshot
+creation, log compaction and chunked snapshot transfer to lagging followers are
+implemented. Membership changes remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -48,6 +51,9 @@ cargo build --workspace --locked
 ```
 
 ### Server and client
+
+See the [Compose guide](deploy/README.md) to run all four servers and a
+separate CLI container. The [rehearsal guide](docs/demo.md) covers failure scenarios.
 
 Inspect the available entry points:
 
@@ -73,9 +79,10 @@ serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
 resets. Followers reply with `not_leader`. Leaders acknowledge writes and
 transactions after commitment and local application. Standalone `ping`, `get`,
-`strln`, `request-log` and `cluster-status` need confirmation from a fresh quorum
-before the leader can answer. With only two of the four voters reachable, the
-leader cannot commit fresh writes or serve fresh reads.
+`strln`, `request-log` and `cluster-status` wait for fresh quorum authority and
+the required applied index. With only two of the four voters reachable, the
+leader cannot commit fresh writes or serve fresh reads. Membership requests also
+require their staging and reconfiguration lifecycle.
 
 The CLI takes its request key from a locked session file (`--session`, default
 `.raft-cli-session.json`) and prints it to stderr. It follows `not_leader` hints with

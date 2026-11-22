@@ -34,6 +34,14 @@ pub fn core_for(
     id: &str,
     recovered: RecoveredState,
 ) -> Result<RaftCore, Box<dyn std::error::Error>> {
+    core_with(id, recovered, u64::MAX)
+}
+
+pub fn core_with(
+    id: &str,
+    recovered: RecoveredState,
+    snapshot_trigger_entries: u64,
+) -> Result<RaftCore, Box<dyn std::error::Error>> {
     Ok(RaftCore::new(
         recovered,
         CoreConfig {
@@ -42,6 +50,7 @@ pub fn core_for(
                 generation: TimerGeneration(4),
                 deadline: LogicalTime(900),
             },
+            snapshot_trigger_entries,
         },
     )?)
 }

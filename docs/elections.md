@@ -40,8 +40,8 @@ helpers; successful replies wait for the corresponding durable writes. Commit
 advancement uses a unique voter quorum and the current-term rule, counting the
 leader only through its durable log end. Incoming well-formed same/current-term
 leader contact resets the election deadline even when its log prefix is
-unmatched. Snapshot requests are still rejected without pretending installation
-occurred; higher terms become durable before the rejection reply.
+unmatched. Snapshot chunks from the current leader reset the deadline the same
+way; higher terms become durable before any reply.
 
 The heartbeat interval is fixed at 200 ms in core. The runtime heartbeat
 configuration field does not change this interval.
@@ -70,9 +70,9 @@ actor handles timeout selection using the configured election range and feeds th
 selected delay, generation, and logical time back into core before arming the
 returned timer. The actor serially applies committed entries and returns ordered
 results to core before client replies. A failed apply batch stops the actor
-without reporting a partial success. The actor serves standalone reads and
-diagnostics only after core confirms authority and application. Membership
-admission and runtime snapshot execution are unavailable.
+without reporting a partial success. Snapshot effects execute on the ordered
+worker. Standalone reads and diagnostics use core read authority and the
+runtime apply barrier. Membership admission remains pending.
 
 Keep these evidence levels distinct:
 
@@ -93,20 +93,14 @@ Keep these evidence levels distinct:
 The timer-selection event/effect variants extend the in-process API only; wire
 RPCs and storage formats are unchanged.
 
-## Snapshot rejection boundary
+## Snapshot failure boundary
 
 Snapshot completion validation failures (`InvalidBatch`, `Compacted`, or
 `Unsupported`) do not stop core; storage `Io` and `Corruption` errors remain
 fail-stop. This policy does not relax ordinary WAL persistence failures.
 Untracked successful snapshot completions cannot change log, configuration,
-commit or applied boundaries.
-
-Core does not stage or install snapshot transfers. All incoming snapshot RPCs,
-including stale snapshots, are rejected with `accepted=false`, `installed=false`,
-and `next_offset=0`; no snapshot effect is emitted. A higher request term still
-must be persisted before replying. No active transfer exists for receipt
-correlation or offset resumption; ignoring a completion does not execute a retry
-or an installation.
+commit or applied boundaries. Transfer and installation are described in
+`docs/storage.md`.
 
 ## Run the checks
 

@@ -1,0 +1,69 @@
+# Rehearse the Raft KV demonstration
+
+Run from a clean checkout with the pinned Rust toolchain, Python 3,
+and Docker Engine with Compose. Use the same Git revision for the build
+and the rehearsal. Start with `git status --short` and `git log -5 --oneline`,
+then show the core, actor, storage worker and client connections in the
+[architecture](architecture.md).
+
+## Rehearse the available system
+
+```sh
+./scripts/check.sh
+docker compose -f deploy/compose.yaml build node-1
+python3 scripts/compose_failover.py
+python3 scripts/compose_kv.py
+docker build -f deploy/Dockerfile.faults -t consensus-wise-faults:local .
+python3 scripts/compose_partition.py
+```
+
+These scripts create temporary networks and volumes. The failover script
+identifies the actual leader from apply events, kills it, and checks the
+former leader reuses its volume and applies the same index after restarting.
+The KV script uses two concurrent client sessions, checks transaction results
+and uses the original request key to retry after socket close. The partition
+script checks connectivity, writes and convergence. Keep the terminal output
+and the tested commit ID with the rehearsal evidence.
+
+To observe a persistent demo cluster interactively, follow the
+[deployment guide](../deploy/README.md). Use the optional dashboards or
+`docker compose -f deploy/compose.yaml logs -f` to follow actor events.
+Show a committed write on a follower seed and point out the CLI redirect.
+Apply logs identify the term, leader, configuration and the index delivered
+to the state machine. Capture the client identity from stderr before any
+retry. Use separate `--session` paths for the two concurrent clients.
+
+## Finish the course sequence as the dependencies land
+
+1. Start four servers and an independent client. Apply the exact impairment
+   profile from the original PDF or Q&A and capture the qdisc plus latency
+   measurements. The profile still needs confirmation.
+2. Show the heartbeat and leader. Run ping
+   and the leader set/append/get sequence. Start reads from followers so the
+   CLI demonstrates redirects. Use [course fixtures](../tests/fixtures/README.md)
+   for operation arguments and expected output.
+3. Run the ruby and ayumu clients concurrently, preserving each session's
+   order. Verify the resulting values through follower seeds.
+4. Kill the elected leader. Show the remaining three elect a successor,
+   then continue with length, delete, and append. Bring the old node back
+   with the same identity and volume. Show it catch up, then run the keys
+   3/4 sequence and inspect the leader's `request-log`.
+5. Once staged membership is available, start a joiner with the same
+   initial voter list, add it, and wait for committed success. Query the log
+   through the joiner and the leader. Run concurrent remove/add requests
+   and the two writes from the course sequence. Confirm the membership
+   changes serialized while writes proceeded.
+6. Show the atomic-transaction fixture. Stop one follower, write more than
+   `limits.snapshot_trigger_entries` entries, restart it and show it catching
+   up through a snapshot after compaction; verify KV and dedup after restart.
+7. Remove fault rules and stop the cluster. Repeat from a clean checkout
+   with the other team members before final sign-off.
+
+Normal shutdown or restart keeps data.
+
+```sh
+docker compose -f deploy/compose.yaml --profile dashboards down
+```
+
+Use a new Compose project name for an independent rehearsal. Delete volumes
+only for an explicit reset of that rehearsal project.

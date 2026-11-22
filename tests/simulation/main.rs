@@ -5,6 +5,7 @@ mod membership;
 mod partition;
 mod recovery;
 mod replication;
+mod snapshots;
 mod support;
 
 use engine::{Delivery, Simulator};

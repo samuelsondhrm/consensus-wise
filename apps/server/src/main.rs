@@ -1,4 +1,5 @@
 use clap::Parser;
+use raft_runtime::LogFormat;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -11,6 +12,9 @@ struct Args {
     /// Validate configuration and exit without starting the server.
     #[arg(long)]
     check_config: bool,
+    /// Runtime event format on stderr.
+    #[arg(long, env = "RAFT_LOG_FORMAT", default_value = "json")]
+    log_format: LogFormat,
 }
 
 fn main() -> ExitCode {
@@ -30,6 +34,6 @@ fn start(args: &Args) -> Result<(), Box<dyn std::error::Error>> {
         println!("configuration valid for node {}", config.node_id.as_ref());
         return Ok(());
     }
-    raft_runtime::run(&args.config)?;
+    raft_runtime::run_with_log_format(&args.config, args.log_format)?;
     Ok(())
 }

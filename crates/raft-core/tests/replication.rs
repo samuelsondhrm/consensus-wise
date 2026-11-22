@@ -34,6 +34,7 @@ fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
                 generation: TimerGeneration(1),
                 deadline: LogicalTime(10),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?)
 }
@@ -57,6 +58,7 @@ fn core_with_log(
                 generation: TimerGeneration(1),
                 deadline: LogicalTime(10),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?;
     Ok(core)
@@ -509,6 +511,7 @@ fn duplicate_read_reply_from_one_voter_counts_once() -> TestResult {
                 generation: TimerGeneration(1),
                 deadline: LogicalTime(10),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?;
     let campaign = core.step(RaftEvent::TimerFired {

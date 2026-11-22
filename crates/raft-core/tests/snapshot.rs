@@ -14,6 +14,7 @@ fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
                 generation: TimerGeneration(1),
                 deadline: LogicalTime(10),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?)
 }
@@ -40,6 +41,7 @@ fn core_with_snapshot(index: u64) -> Result<RaftCore, Box<dyn std::error::Error>
                 generation: TimerGeneration(1),
                 deadline: LogicalTime(10),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?)
 }
@@ -252,7 +254,7 @@ fn unsolicited_snapshot_completions_cannot_change_consensus_state()
 }
 
 #[test]
-fn stale_or_unimplemented_snapshot_rpc_is_rejected_without_install_effects()
+fn snapshot_already_covered_by_the_commit_index_reports_installed_without_install_effects()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut core = core_with_snapshot(5)?;
     for included in [4, 5] {
@@ -276,11 +278,207 @@ fn stale_or_unimplemented_snapshot_rpc_is_rejected_without_install_effects()
                 },
             )),
         });
-        assert!(effects.iter().any(|effect| matches!(effect, Effect::ReplyRpc { response: raft_types::RpcResponse::Snapshot(reply), .. } if !reply.accepted && !reply.installed && reply.next_offset == 0)));
+        assert!(effects.iter().any(|effect| matches!(effect, Effect::ReplyRpc { response: raft_types::RpcResponse::Snapshot(reply), .. } if reply.accepted && reply.installed)));
         assert!(!effects.iter().any(|effect| matches!(
             effect,
             Effect::InstallSnapshot { .. } | Effect::CreateSnapshot { .. }
         )));
+        assert_eq!(core.status()?.commit_index, LogIndex(5));
+    }
+    Ok(())
+}
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn n2() -> Result<NodeId, raft_types::EmptyNodeId> {
+    NodeId::try_from("n2".to_owned())
+}
+
+/// Independent of the core codec, so the two check each other.
+fn encode(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for group in bytes.chunks(3) {
+        let byte = |i: usize| u32::from(group.get(i).copied().unwrap_or_default());
+        let bits = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for position in 0..4 {
+            let index = usize::try_from((bits >> (18 - 6 * position)) & 63).unwrap_or_default();
+            text.push(match DIGITS.get(index) {
+                Some(digit) if position <= group.len() => char::from(*digit),
+                _ => '=',
+            });
+        }
+    }
+    text
+}
+
+/// n1 as a follower of leader n2 in term 1, receiving a snapshot at index 3.
+struct Transfer {
+    core: RaftCore,
+    meta: SnapshotMeta,
+    bytes: Vec<u8>,
+    next_rpc: u64,
+}
+
+impl Transfer {
+    fn new() -> TestResult<Self> {
+        let mut core = core()?;
+        let bytes = serde_json::to_vec(&raft_types::StateMachineSnapshot {
+            last_applied: LogIndex(3),
+            ..Default::default()
+        })?;
+        let configuration = core.status()?.effective_configuration;
+        let meta =
+            raft_storage::snapshot_meta(LogIndex(3), raft_types::Term(1), configuration, &bytes);
+        // Adopt term 1 first so chunks do not need a hard-state write.
+        let effects = core.step(RaftEvent::RpcReceived {
+            rpc_id: raft_types::RpcId(1),
+            from: n2()?,
+            message: raft_types::RpcRequest::Vote(raft_types::VoteRequest {
+                term: raft_types::Term(1),
+                candidate_id: n2()?,
+                last_log_index: LogIndex(0),
+                last_log_term: raft_types::Term(0),
+            }),
+        });
+        let effect_id = effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Persist { effect_id, .. } => Some(*effect_id),
+                _ => None,
+            })
+            .ok_or("term change was not persisted")?;
+        let _ = core.step(RaftEvent::Persisted {
+            effect_id,
+            result: Ok(raft_types::StorageReceipt {
+                effect_id,
+                durable_log_end: LogIndex(0),
+            }),
+        });
+        Ok(Self {
+            core,
+            meta,
+            bytes,
+            next_rpc: 10,
+        })
+    }
+
+    fn send(&mut self, offset: u64, data: String, done: bool) -> TestResult<Vec<Effect>> {
+        self.next_rpc += 1;
+        Ok(self.core.step(RaftEvent::RpcReceived {
+            rpc_id: raft_types::RpcId(self.next_rpc),
+            from: n2()?,
+            message: raft_types::RpcRequest::Snapshot(Box::new(
+                raft_types::InstallSnapshotRequest {
+                    term: raft_types::Term(1),
+                    leader_id: n2()?,
+                    meta: self.meta.clone(),
+                    offset,
+                    data_base64: data,
+                    done,
+                },
+            )),
+        }))
+    }
+
+    fn chunk(&self, from: usize, to: usize) -> String {
+        encode(self.bytes.get(from..to).unwrap_or_default())
+    }
+
+    /// Sends the whole snapshot as one final chunk and returns the install effect ID.
+    fn send_all(&mut self) -> TestResult<raft_types::EffectId> {
+        let all = self.chunk(0, self.bytes.len());
+        let effects = self.send(0, all, true)?;
+        assert!(reply(&effects).is_none(), "reply must wait for the install");
+        effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::InstallSnapshot {
+                    effect_id, bytes, ..
+                } if *bytes == self.bytes => Some(*effect_id),
+                _ => None,
+            })
+            .ok_or_else(|| "no install effect with the staged bytes".into())
+    }
+}
+
+fn reply(effects: &[Effect]) -> Option<raft_types::InstallSnapshotResponse> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::ReplyRpc {
+            response: raft_types::RpcResponse::Snapshot(reply),
+            ..
+        } => Some(reply.clone()),
+        _ => None,
+    })
+}
+
+fn answer(effects: &[Effect]) -> TestResult<(bool, u64)> {
+    let reply = reply(effects).ok_or("chunk was not answered")?;
+    assert!(!reply.installed);
+    Ok((reply.accepted, reply.next_offset))
+}
+
+#[test]
+fn follower_stages_chunks_in_order_and_reports_the_offset_it_expects() -> TestResult {
+    let mut transfer = Transfer::new()?;
+    let first = transfer.chunk(0, 4);
+    assert_eq!(answer(&transfer.send(0, first, false)?)?, (true, 4));
+    // A resent chunk after a lost reply, or a gap, reports the staged end.
+    for offset in [2, 8] {
+        let data = transfer.chunk(4, 8);
+        assert_eq!(answer(&transfer.send(offset, data, false)?)?, (false, 4));
+    }
+    assert_eq!(
+        answer(&transfer.send(4, "not base64!".into(), false)?)?,
+        (false, 4)
+    );
+    // `done` before the advertised length discards the staged bytes.
+    let short = transfer.chunk(4, 8);
+    assert_eq!(answer(&transfer.send(4, short, true)?)?, (false, 0));
+    let second = transfer.chunk(4, 8);
+    assert_eq!(answer(&transfer.send(4, second, false)?)?, (false, 0));
+    transfer.send_all()?;
+    Ok(())
+}
+
+#[test]
+fn install_completion_replies_and_moves_the_boundary_or_lets_the_leader_retry() -> TestResult {
+    for rejected in [true, false] {
+        let mut transfer = Transfer::new()?;
+        let effect_id = transfer.send_all()?;
+        let result = if rejected {
+            Err(StorageError::InvalidBatch("sha256 mismatch".into()))
+        } else {
+            Ok(SnapshotReceipt {
+                snapshot_id: transfer.meta.snapshot_id.clone(),
+                durable_log_end: LogIndex(3),
+            })
+        };
+        let effects = transfer.core.step(RaftEvent::SnapshotInstalled {
+            effect_id,
+            metadata: transfer.meta.clone(),
+            result,
+        });
+        assert!(!effects.iter().any(|e| matches!(e, Effect::StopNode { .. })));
+        let reply = reply(&effects).ok_or("install was not answered")?;
+        let status = transfer.core.status()?;
+        if rejected {
+            assert_eq!(
+                (reply.accepted, reply.installed, reply.next_offset),
+                (false, false, 0)
+            );
+            assert_eq!(status.commit_index, LogIndex(0));
+            // The leader can restart the transfer.
+            transfer.send_all()?;
+        } else {
+            assert!(reply.accepted && reply.installed);
+            assert_eq!(
+                (status.commit_index, status.last_applied),
+                (LogIndex(3), LogIndex(3))
+            );
+            let view = transfer.core.log_view(None, None);
+            assert_eq!(view.snapshot_meta, Some(transfer.meta.clone()));
+        }
     }
     Ok(())
 }

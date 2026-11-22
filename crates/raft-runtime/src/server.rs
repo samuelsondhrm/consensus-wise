@@ -1,5 +1,5 @@
 use crate::{
-    actor::{ActorError, serve_node_until},
+    actor::{ActorError, LogFormat, serve_node_with_log_format},
     config::{ConfigError, NodeConfig},
     storage_worker::{StorageWorker, WorkerError},
 };
@@ -48,6 +48,17 @@ pub enum ServerError {
 /// # Panics
 /// Must be called from outside a Tokio runtime.
 pub fn run(config_path: &Path) -> Result<(), ServerError> {
+    run_with_log_format(config_path, LogFormat::default())
+}
+
+/// Runs a durable server with the selected stderr event format.
+///
+/// # Errors
+/// Reports invalid configuration, startup, recovery, network or actor failures.
+///
+/// # Panics
+/// Must be called from outside a Tokio runtime.
+pub fn run_with_log_format(config_path: &Path, format: LogFormat) -> Result<(), ServerError> {
     let config = NodeConfig::load(config_path)?;
     let runtime = Builder::new_current_thread()
         .enable_all()
@@ -55,11 +66,15 @@ pub fn run(config_path: &Path) -> Result<(), ServerError> {
         .map_err(ServerError::Runtime)?;
     runtime.block_on(async {
         let shutdown = shutdown_signal().map_err(ServerError::Signal)?;
-        serve(config, shutdown).await
+        serve(config, shutdown, format).await
     })
 }
 
-async fn serve(config: NodeConfig, shutdown: impl Future<Output = ()>) -> Result<(), ServerError> {
+async fn serve(
+    config: NodeConfig,
+    shutdown: impl Future<Output = ()>,
+    format: LogFormat,
+) -> Result<(), ServerError> {
     let storage_config = config.clone();
     let (storage, recovered) =
         StorageWorker::start(config.limits.actor_channel_capacity, move || {
@@ -85,13 +100,14 @@ async fn serve(config: NodeConfig, shutdown: impl Future<Output = ()>) -> Result
     let election_delay = Millis(fastrand::u64(
         config.timing.election_min_ms..=config.timing.election_max_ms,
     ));
-    serve_node_until(
+    serve_node_with_log_format(
         listener,
         config,
         storage,
         recovered,
         election_delay,
         shutdown,
+        format,
     )
     .await?;
     Ok(())

@@ -50,6 +50,13 @@ class Compose:
 
     def direct_write(self, node, request_id, key, value):
         frame = self.execute_frame(request_id, {"set": {"key": key, "value": value}})
+        return self.direct_exchange(node, frame)
+
+    def direct_read(self, node):
+        frame = self.execute_frame(100, {"get": {"key": "partition-probe"}})
+        return self.direct_exchange(node, frame)
+
+    def direct_exchange(self, node, frame):
         result = self.run_raw(
             "run", "--rm", "-T", "--entrypoint", "timeout", "client", "2", "bash", "-ec",
             'exec 3<>"/dev/tcp/$1/7000"; cat >&3; cat <&3', "exchange-frame", node,
@@ -67,15 +74,18 @@ class Compose:
         return envelope
 
     def execute_frame(self, request_id, operation):
+        return self.frame("execute", {
+            "client_id": self.project,
+            "request_id": str(request_id),
+            "command": {"single": operation},
+        })
+
+    def frame(self, method, params):
         payload = json.dumps({
             "version": 1,
             "id": self.project,
-            "method": "execute",
-            "params": {
-                "client_id": self.project,
-                "request_id": str(request_id),
-                "command": {"single": operation},
-            },
+            "method": method,
+            "params": params,
         }).encode()
         return len(payload).to_bytes(4, "big") + payload
 
@@ -104,15 +114,15 @@ class Compose:
 
         return wait_for(f"write {request_id} via {seeds}", probe)
 
-    def applied(self, node, request_id, remaining, index=None):
+    def records(self, node, remaining):
         try:
             output = self.run("logs", "--no-color", "--no-log-prefix", node, timeout=remaining)
         except subprocess.TimeoutExpired:
-            return None
-        for line in reversed(output.stdout.splitlines()):
-            if not line.startswith("{"):
-                continue
-            record = json.loads(line)
+            return []
+        return [json.loads(line) for line in output.stdout.splitlines() if line.startswith("{")]
+
+    def applied(self, node, request_id, remaining, index=None):
+        for record in reversed(self.records(node, remaining)):
             if record.get("event") != "entries_applied" or not record.get("status"):
                 continue
             for entry in record["entries"]:
@@ -139,7 +149,7 @@ class Compose:
 
 
 @contextmanager
-def cluster(scenario):
+def cluster(scenario, *, extra_profiles=()):
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt
 
@@ -159,6 +169,7 @@ def cluster(scenario):
         raise
     finally:
         try:
-            compose.run("--profile", "tools", "down", "--volumes", "--remove-orphans")
+            profiles = [word for profile in ("tools", *extra_profiles) for word in ("--profile", profile)]
+            compose.run(*profiles, "down", "--volumes", "--remove-orphans")
         finally:
             signal.signal(signal.SIGTERM, previous)

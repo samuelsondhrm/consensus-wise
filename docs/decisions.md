@@ -76,9 +76,13 @@ boundaries and unavailable behavior are described in [architecture](architecture
 
 The heartbeat interval is fixed at 200 ms in core; the runtime heartbeat config
 field does not currently alter it. Election timeout selection uses the actor's
-configured range. Storage-side snapshots exist, but core/runtime snapshot execution
-is incomplete. Membership changes are unavailable pending staging and
-reconfiguration.
+configured range. The worker executes snapshot publication and reads; core
+triggers snapshots after `limits.snapshot_trigger_entries` applied entries and
+transfers them in chunks. Runtime serves standalone reads and diagnostics
+after the core's quorum authority and the application index barrier.
+Membership changes are unavailable
+pending staging and reconfiguration. These limitations do not change the durable
+write and transaction path.
 
 ## Course clarifications
 

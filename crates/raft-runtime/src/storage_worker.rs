@@ -1,14 +1,68 @@
-use raft_storage::Storage;
-use raft_types::{EffectId, PersistBatch, RaftEvent, RecoveredState, StorageError, StorageReceipt};
+use raft_storage::{SnapshotChunk, Storage};
+use raft_types::{
+    EffectId, PersistBatch, RaftEvent, RecoveredState, SnapshotMeta, SnapshotReceipt, StorageError,
+    StorageReceipt,
+};
 use std::{
+    future::Future,
     io,
     panic::{AssertUnwindSafe, catch_unwind},
+    sync::Arc,
     thread,
 };
-use tokio::sync::{Semaphore, mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 pub type PersistSubmission = (EffectId, PersistBatch);
 pub type SubmitError = mpsc::error::TrySendError<PersistSubmission>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotPublication {
+    Create,
+    Install,
+}
+
+#[derive(Debug)]
+pub struct SnapshotSubmission {
+    pub publication: SnapshotPublication,
+    pub effect_id: EffectId,
+    pub metadata: SnapshotMeta,
+    pub bytes: Vec<u8>,
+}
+
+impl SnapshotPublication {
+    pub(crate) fn complete(
+        self,
+        effect_id: EffectId,
+        metadata: SnapshotMeta,
+        result: Result<SnapshotReceipt, StorageError>,
+    ) -> RaftEvent {
+        match self {
+            Self::Create => RaftEvent::SnapshotPrepared {
+                effect_id,
+                metadata,
+                result,
+            },
+            Self::Install => RaftEvent::SnapshotInstalled {
+                effect_id,
+                metadata,
+                result,
+            },
+        }
+    }
+}
+
+type ReadReply = (OwnedSemaphorePermit, Result<Vec<u8>, StorageError>);
+
+#[derive(Debug)]
+enum Command {
+    Persist(PersistSubmission),
+    Publish(Box<SnapshotSubmission>),
+    Read {
+        chunk: SnapshotChunk,
+        result: oneshot::Sender<ReadReply>,
+        slot: OwnedSemaphorePermit,
+    },
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum WorkerError {
@@ -33,11 +87,12 @@ pub enum WorkerError {
 
 #[derive(Debug)]
 pub struct StorageWorker {
-    commands: Option<mpsc::Sender<PersistSubmission>>,
+    commands: Option<mpsc::Sender<Command>>,
     completions: mpsc::Receiver<RaftEvent>,
     thread: Option<thread::JoinHandle<()>>,
     capacity: usize,
     pending: usize,
+    read_slots: Arc<Semaphore>,
 }
 
 impl StorageWorker {
@@ -70,6 +125,7 @@ impl StorageWorker {
             thread: Some(handle),
             capacity,
             pending: 0,
+            read_slots: Arc::new(Semaphore::new(capacity)),
         };
         match ready_rx.await {
             Ok(Ok(recovered)) => Ok((worker, recovered)),
@@ -94,19 +150,83 @@ impl StorageWorker {
         effect_id: EffectId,
         batch: PersistBatch,
     ) -> Result<(), SubmitError> {
-        let submission = (effect_id, batch);
-        let Some(commands) = &self.commands else {
-            return Err(mpsc::error::TrySendError::Closed(submission));
-        };
-        if commands.is_closed() {
-            return Err(mpsc::error::TrySendError::Closed(submission));
-        }
-        // Completed-but-unconsumed events still occupy the outstanding-work budget.
-        if self.pending >= self.capacity {
-            return Err(mpsc::error::TrySendError::Full(submission));
-        }
-        commands.try_send(submission)?;
+        self.submit((effect_id, batch), |submission| {
+            Ok(Command::Persist(submission))
+        })?;
         self.pending += 1;
+        Ok(())
+    }
+
+    /// Queues publication on the same thread and in the same FIFO as WAL writes.
+    ///
+    /// # Errors
+    /// Full and Closed return ownership of the unsent submission.
+    pub fn try_publish_snapshot(
+        &mut self,
+        submission: SnapshotSubmission,
+    ) -> Result<(), mpsc::error::TrySendError<Box<SnapshotSubmission>>> {
+        self.submit(Box::new(submission), |submission| {
+            Ok(Command::Publish(submission))
+        })?;
+        self.pending += 1;
+        Ok(())
+    }
+
+    /// Queues a chunk read behind prior storage commands. The returned future
+    /// holds its share of the outstanding-work budget until the result is consumed.
+    ///
+    /// # Errors
+    /// Full and Closed return the unsent chunk request. The future reports backend
+    /// errors or a disconnected worker.
+    pub fn try_read_snapshot(
+        &mut self,
+        chunk: SnapshotChunk,
+    ) -> Result<
+        impl Future<Output = Result<Vec<u8>, StorageError>> + use<>,
+        mpsc::error::TrySendError<SnapshotChunk>,
+    > {
+        let slots = Arc::clone(&self.read_slots);
+        let (result, received) = oneshot::channel();
+        self.submit(chunk, move |chunk| {
+            let Ok(slot) = slots.try_acquire_owned() else {
+                // Capacity was checked before reserving the command. Returning
+                // the request also releases the unused queue reservation.
+                return Err(chunk);
+            };
+            Ok(Command::Read {
+                chunk,
+                result,
+                slot,
+            })
+        })?;
+        Ok(async move {
+            let (_slot, result) = received
+                .await
+                .map_err(|_| StorageError::Io("storage thread dropped snapshot read".into()))?;
+            result
+        })
+    }
+
+    fn submit<T>(
+        &self,
+        submission: T,
+        command: impl FnOnce(T) -> Result<Command, T>,
+    ) -> Result<(), mpsc::error::TrySendError<T>> {
+        use mpsc::error::TrySendError::{Closed, Full};
+
+        let Some(commands) = self.commands.as_ref().filter(|sender| !sender.is_closed()) else {
+            return Err(Closed(submission));
+        };
+        // Completed-but-unconsumed work still occupies the budget.
+        if self.pending() >= self.capacity {
+            return Err(Full(submission));
+        }
+        let permit = match commands.try_reserve() {
+            Ok(permit) => permit,
+            Err(Full(())) => return Err(Full(submission)),
+            Err(Closed(())) => return Err(Closed(submission)),
+        };
+        permit.send(command(submission).map_err(Full)?);
         Ok(())
     }
 
@@ -127,9 +247,21 @@ impl StorageWorker {
         }
     }
 
+    /// Accepted persists and publications whose completion is not yet received.
+    #[must_use]
+    pub fn pending_completions(&self) -> usize {
+        self.pending
+    }
+
+    /// Resolves once a chunk read releases its budget slot, or at once if a slot is free.
+    pub async fn read_released(&self) {
+        // The semaphore is never closed while the worker exists.
+        let _ = self.read_slots.acquire().await;
+    }
+
     #[must_use]
     pub fn pending(&self) -> usize {
-        self.pending
+        self.pending + (self.capacity - self.read_slots.available_permits())
     }
 
     /// Closes ingress, drains accepted completions and joins the storage thread.
@@ -173,7 +305,7 @@ impl Drop for StorageWorker {
 
 fn run_worker<F, S>(
     open: F,
-    mut commands: mpsc::Receiver<PersistSubmission>,
+    mut commands: mpsc::Receiver<Command>,
     completions: &mpsc::Sender<RaftEvent>,
     ready: oneshot::Sender<Result<RecoveredState, StorageError>>,
 ) where
@@ -198,22 +330,75 @@ fn run_worker<F, S>(
         return;
     }
     let mut failure: Option<StorageError> = None;
-    while let Some((effect_id, batch)) = commands.blocking_recv() {
-        let result = if let Some(error) = &failure {
-            Err(error.clone())
-        } else {
-            persist(&mut storage, effect_id, &batch)
+    while let Some(command) = commands.blocking_recv() {
+        let event = match command {
+            Command::Persist((effect_id, batch)) => {
+                let result = match &failure {
+                    Some(error) => Err(error.clone()),
+                    None => persist(&mut storage, effect_id, &batch),
+                };
+                if let Err(error) = &result {
+                    failure = Some(error.clone());
+                }
+                RaftEvent::Persisted { effect_id, result }
+            }
+            Command::Publish(submission) => {
+                let result = match &failure {
+                    Some(error) => Err(error.clone()),
+                    None => publish(&mut storage, &submission),
+                };
+                if let Err(error) = &result
+                    && snapshot_failure_is_fatal(error)
+                {
+                    failure = Some(error.clone());
+                }
+                submission
+                    .publication
+                    .complete(submission.effect_id, submission.metadata, result)
+            }
+            Command::Read {
+                chunk,
+                result,
+                slot,
+            } => {
+                let read = match &failure {
+                    Some(error) => Err(error.clone()),
+                    None => storage_call("read snapshot", || storage.read_snapshot(&chunk)),
+                };
+                if let Err(error) = &read
+                    && snapshot_failure_is_fatal(error)
+                {
+                    failure = Some(error.clone());
+                }
+                let _ = result.send((slot, read));
+                continue;
+            }
         };
-        if let Err(error) = &result {
-            failure = Some(error.clone());
-        }
-        if completions
-            .blocking_send(RaftEvent::Persisted { effect_id, result })
-            .is_err()
-        {
+        if completions.blocking_send(event).is_err() {
             return;
         }
     }
+}
+
+pub(crate) fn snapshot_failure_is_fatal(error: &StorageError) -> bool {
+    matches!(error, StorageError::Io(_) | StorageError::Corruption(_))
+}
+
+fn publish<S: Storage>(
+    storage: &mut S,
+    submission: &SnapshotSubmission,
+) -> Result<SnapshotReceipt, StorageError> {
+    let receipt = storage_call("publish snapshot", || {
+        storage.publish_snapshot(&submission.metadata, &submission.bytes)
+    })?;
+    if receipt.snapshot_id != submission.metadata.snapshot_id
+        || receipt.durable_log_end < submission.metadata.last_included_index
+    {
+        return Err(StorageError::Corruption(
+            "unexpected snapshot receipt".into(),
+        ));
+    }
+    Ok(receipt)
 }
 
 fn persist<S: Storage>(

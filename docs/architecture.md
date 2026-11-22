@@ -2,8 +2,10 @@
 
 The core implements durability-gated elections, log replication, commitment and
 committed-entry apply work (see `docs/storage.md`). The runtime actor connects the
-TCP adapter to core events, the storage worker and the KV state machine; read
-authority, membership changes and snapshot execution remain separate integration work.
+TCP adapter to core events, the storage worker and the KV state machine. Core
+authorizes reads and runtime waits for application before answering. Core
+triggers snapshots and transfers them to lagging followers (see
+`docs/storage.md`). Membership changes remain separate integration work.
 
 ## Dependency direction
 
@@ -33,7 +35,7 @@ or KV dependency. There is no Raft library dependency.
 | Wire              | raft-transport/src/protocol.rs RequestEnvelope / ResponseEnvelope         |
 | TCP               | raft-transport send_with_deadline, send_async, tcp::serve                |
 | Configuration     | NodeConfig::{load, from_json, validate} in raft-runtime config           |
-| Storage worker    | StorageWorker::{start, try_persist, next_completion, shutdown}            |
+| Storage worker    | StorageWorker::{start, try_persist, try_publish_snapshot, try_read_snapshot, next_completion, shutdown} |
 | Actor             | raft_runtime::actor::serve_node(listener, config, storage, recovered, election_delay) |
 | Server startup    | raft_runtime::run(&Path) with locked FileStorage recovery                 |
 | Simulator         | tests/simulation/engine.rs Simulator::{add_node, schedule, step}          |
@@ -70,8 +72,8 @@ and status lookups propagate `LogError` rather than substituting a configuration
 
 Contract v1.1 (see decisions.md) specifies these seams. CreateSnapshot carries the
 boundary term and committed configuration; InstallSnapshot carries the complete
-snapshot bytes, so there is no staged handle type. Core chunk staging and runtime
-snapshot execution are unavailable.
+snapshot bytes. ReadSnapshotChunk asks the worker for one chunk of at most
+`limits.snapshot_chunk_bytes` and returns SnapshotChunkRead to core.
 The filesystem backend validates the configured cluster and node identity
 against meta.json during WAL recovery. One PersistBatch is one
 WAL record holding hard state, truncation and entries in a single WAL file, and
@@ -145,18 +147,34 @@ reports Busy before admission. Exhausting the actor's deferred-effect capacity
 reports a runtime error.
 
 The actor handles SelectElectionTimeout, Persist, SendRpc, ReplyRpc, ReplyClient,
-ArmTimer, ApplyCommitted, ServeRead, EmitEvent and StopNode. Apply runs serially
-and returns ordered AppliedEntry results to core. An apply failure terminates
-the actor without an Applied event or partial success reply. Each apply batch has
+ArmTimer, ApplyCommitted, CreateSnapshot, InstallSnapshot, EmitEvent and StopNode.
+Apply runs serially and returns
+ordered AppliedEntry results to core; any apply failure terminates the actor
+without an Applied event or partial success reply. Each emitted apply batch has
 one complete acknowledgment range. Core accepts these ranges in FIFO order and
-rejects partial, skipped, duplicate or out-of-order results. The actor checks the
-applied boundary before serving a KV read or constructing a diagnostic response.
-Snapshot effects remain unsupported.
+rejects partial, skipped, duplicate or out-of-order results.
+
+For ServeRead, the actor waits until KV has applied through the read index.
+An authorized read waiting on application occupies its existing bounded client
+waiter. Expiry frees it. A term, leader-role, or effective-configuration change
+invalidates it. KV queries use the state machine. Diagnostics use the core's
+status and log_view APIs. Log pages request at most 128 entries from core,
+then transport trims by the actual encoded envelope size.
+
+Snapshot effects wait for earlier storage completions and suspend further
+effect dispatch during publication. Creation checks the application boundary
+before encoding. Installation verifies the bytes and restores into a
+temporary state machine before submission. A successful receipt swaps in the
+restored state and returns `SnapshotInstalled` before dispatch resumes. A
+rejected restore leaves application state and disk untouched. I/O and
+corruption errors stop the actor and recovery decides the durable boundary.
 
 ### Runtime logs and shutdown
 
-The actor writes one JSON object per line to stderr. Each record has an
-`event` and `node_id`. The other fields depend on the event.
+The actor defaults to one JSON object per stderr line. Each record carries
+`event`, `node_id`, `term`, `role`, `leader_id`, `commit_index`, and
+`last_applied`. Core context is null when unavailable. The server's
+`--log-format human` renders the same context in text.
 
 | Events | Fields |
 | --- | --- |
@@ -165,6 +183,8 @@ The actor writes one JSON object per line to stderr. Each record has an
 | `rpc_received`, `rpc_started`, `rpc_completed` | Local `rpc_id`, `peer_id`, RPC kind for receive/start, sent term and timer generation for outbound calls. Completion reports any transport error. |
 | `timer_armed`, `timer_fired` | Timer kind and generation with the configured delay or elapsed logical time in milliseconds. |
 | `storage_submitted`, `storage_completed` | `effect_id`, with `during_shutdown` and any storage error on completion. |
+| `entries_applied` | Entry indexes and request identities, plus post-apply core status. |
+| `snapshot_completed` | Publication type, effect ID, snapshot ID and boundary, with any error. |
 | `storage_shutdown_failed` | Error returned while draining or joining the worker. |
 
 Log records omit request bodies, KV values and snapshot bytes. An RPC start

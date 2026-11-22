@@ -39,6 +39,7 @@ fn setup_with(
                     generation: TimerGeneration(1),
                     deadline: LogicalTime(10),
                 },
+                snapshot_trigger_entries: u64::MAX,
             },
         )?,
         me,

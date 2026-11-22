@@ -1,3 +1,6 @@
+mod reads;
+mod snapshots;
+
 use super::*;
 use raft_storage::{Fault, MemoryStorage, Storage};
 use raft_transport::{
@@ -71,7 +74,7 @@ impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
         Ok(self.status.clone())
     }
 
-    fn log_view(&self, _from_index: Option<LogIndex>, limit: Option<u64>) -> raft_types::LogView {
+    fn log_view(&self, _from_index: Option<LogIndex>, _limit: Option<u64>) -> raft_types::LogView {
         raft_types::LogView {
             term: self.status.term,
             leader_id: self.status.leader_hint.leader_id.clone(),
@@ -79,7 +82,7 @@ impl<F: FnMut(RaftEvent) -> Vec<Effect>> EventCore for Script<F> {
             last_applied: self.status.last_applied,
             snapshot_meta: None,
             entries: Vec::new(),
-            next_from: limit.map(LogIndex),
+            next_from: None,
         }
     }
 }
@@ -111,7 +114,6 @@ fn actor<F: FnMut(RaftEvent) -> Vec<Effect>>(
             status,
         },
         KvStateMachine::default(),
-        LogIndex(0),
         storage,
         Instant::now(),
     )
@@ -375,16 +377,10 @@ async fn real_core_election_reset_selects_and_arms_a_fresh_timeout() -> TestResu
                 generation: TimerGeneration(0),
                 deadline: LogicalTime(0),
             },
+            snapshot_trigger_entries: u64::MAX,
         },
     )?;
-    let mut actor = Actor::new(
-        config,
-        core,
-        KvStateMachine::default(),
-        LogIndex(0),
-        storage,
-        epoch,
-    );
+    let mut actor = Actor::new(config, core, KvStateMachine::default(), storage, epoch);
 
     let candidate = NodeId::try_from("node-2".to_owned())?;
     let before = Instant::now();
@@ -634,6 +630,108 @@ async fn core_log_effect_does_not_interrupt_client_reply() -> TestResult {
 }
 
 #[tokio::test]
+async fn admin_tcp_keeps_request_identity_and_routes_out_of_order_replies() -> TestResult {
+    use raft_types::{ClientSuccess, ConfigurationChange, Member};
+
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let learner = NodeId::try_from("node-5".to_owned())?;
+    let removed = config.node_id.clone();
+    let mut pending = Vec::new();
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let initial = config.initial_configuration.clone();
+    let actor = actor(config, storage, move |event| {
+        let RaftEvent::ClientReceived {
+            local_token,
+            key,
+            request,
+            ..
+        } = event
+        else {
+            return Vec::new();
+        };
+        let (index, voters) = match &request {
+            ClientRequest::ChangeMembership(ConfigurationChange::Add { member }) => {
+                let mut voters = initial.voters.clone();
+                voters.insert(member.node_id.clone(), member.address.clone());
+                (LogIndex(10), voters)
+            }
+            ClientRequest::ChangeMembership(ConfigurationChange::Remove { node_id }) => {
+                let mut voters = initial.voters.clone();
+                voters.remove(node_id);
+                (LogIndex(11), voters)
+            }
+            _ => return Vec::new(),
+        };
+        let _ = tx.send((key, request));
+        pending.push(Effect::ReplyClient {
+            local_token,
+            response: ClientResponse::Success(ClientSuccess::Configuration(
+                raft_types::Configuration { index, voters },
+            )),
+        });
+        if pending.len() == 2 {
+            return pending.drain(..).rev().collect();
+        }
+        Vec::new()
+    });
+    let (address, server) = start(actor).await?;
+    let add_key = RequestKey {
+        client_id: "join-admin".into(),
+        request_id: "19".into(),
+    };
+    let remove_key = RequestKey {
+        client_id: "remove-admin".into(),
+        request_id: "23".into(),
+    };
+    let target = "node-5:7000".to_owned();
+    let (add, remove) = tokio::join!(
+        exchange(
+            address,
+            Request::AddMember {
+                key: add_key.clone(),
+                node_id: learner.clone(),
+                address: target.clone()
+            }
+        ),
+        exchange(
+            address,
+            Request::RemoveMember {
+                key: remove_key.clone(),
+                node_id: removed.clone()
+            }
+        ),
+    );
+    assert!(
+        matches!(add?, Response::Ok { result: ResponseResult::Client(ClientSuccess::Configuration(config)) }
+        if config.index == LogIndex(10) && config.voters.get(&learner) == Some(&target))
+    );
+    assert!(
+        matches!(remove?, Response::Ok { result: ResponseResult::Client(ClientSuccess::Configuration(config)) }
+        if config.index == LogIndex(11) && !config.voters.contains_key(&removed))
+    );
+    let received = [
+        timeout(WAIT, events.recv()).await?,
+        timeout(WAIT, events.recv()).await?,
+    ];
+    assert!(received.contains(&Some((
+        add_key,
+        ClientRequest::ChangeMembership(ConfigurationChange::Add {
+            member: Member {
+                node_id: learner,
+                address: target
+            },
+        })
+    ))));
+    assert!(received.contains(&Some((
+        remove_key,
+        ClientRequest::ChangeMembership(ConfigurationChange::Remove { node_id: removed })
+    ))));
+    server.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn outbound_rpc_preserves_term_generation_and_serializes_each_peer() -> TestResult {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let peer_address = listener.local_addr()?.to_string();
@@ -806,160 +904,31 @@ async fn full_ingress_rejects_before_proposal() -> TestResult {
 }
 
 #[tokio::test]
-async fn serve_read_returns_query_result_after_authority_effect() -> TestResult {
+async fn unavailable_effect_stops_actor_without_acknowledging_client() -> TestResult {
     let config = config()?;
     let (storage, _) = memory(&config).await?;
     let actor = actor(config, storage, |event| match event {
-        RaftEvent::ClientReceived {
-            local_token,
-            request,
-            ..
-        } => vec![Effect::ServeRead {
-            local_token,
-            read_index: LogIndex(0),
-            request,
-        }],
+        RaftEvent::ClientReceived { local_token, .. } => vec![
+            Effect::ServeRead {
+                local_token,
+                read_index: LogIndex(0),
+                request: ClientRequest::Execute(ClientCommand::Transaction(Vec::new())),
+            },
+            not_leader(local_token),
+        ],
         _ => Vec::new(),
     });
-    let (address, server) = start(actor).await?;
-    assert!(matches!(
-        exchange(address, ping()).await?,
-        Response::Ok {
-            result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
-                raft_types::ClientResult::Single(raft_types::OperationResult::Pong {})
-            ))
-        }
-    ));
-    assert!(matches!(
-        exchange(
-            address,
-            Request::Execute {
-                key: RequestKey {
-                    client_id: "client".into(),
-                    request_id: "2".into(),
-                },
-                command: ClientCommand::Single(Operation::Strlen {
-                    key: "missing".into(),
-                }),
-            }
-        )
-        .await?,
-        Response::Ok {
-            result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
-                raft_types::ClientResult::Single(raft_types::OperationResult::Length(0))
-            ))
-        }
-    ));
-    server.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn serve_read_waits_for_the_authorized_application_index() -> TestResult {
-    let config = config()?;
-    let (storage, _) = memory(&config).await?;
-    let actor = actor(config, storage, |event| match event {
-        RaftEvent::ClientReceived { local_token, .. } => vec![Effect::ServeRead {
-            local_token,
-            read_index: LogIndex(1),
-            request: ClientRequest::Execute(ClientCommand::Single(Operation::Ping {})),
-        }],
-        _ => Vec::new(),
-    });
+    let mut actor = actor;
+    actor.core.status.role = Role::Leader;
     let (address, server) = start(actor).await?;
     let client = tokio::spawn(exchange(address, ping()));
     assert!(matches!(
         timeout(WAIT, server).await??,
-        Err(ActorError::ReadIndexNotApplied {
-            requested: LogIndex(1),
-            applied: LogIndex(0),
-        })
+        Err(ActorError::UnsupportedEffect(
+            "ServeRead for a write request"
+        ))
     ));
     assert!(timeout(WAIT, client).await??.is_err());
-    Ok(())
-}
-
-#[tokio::test]
-async fn serve_read_applies_through_read_index_before_querying_kv() -> TestResult {
-    let config = config()?;
-    let (storage, _) = memory(&config).await?;
-    let actor = actor(config, storage, |event| match event {
-        RaftEvent::ClientReceived { .. } => vec![Effect::ApplyCommitted {
-            entries: vec![raft_types::LogEntry {
-                index: LogIndex(1),
-                term: Term(1),
-                payload: raft_types::LogPayload::Client {
-                    key: RequestKey {
-                        client_id: "writer".into(),
-                        request_id: "1".into(),
-                    },
-                    command: ClientCommand::Single(Operation::Set {
-                        key: "k".into(),
-                        value: "v".into(),
-                    }),
-                },
-            }],
-        }],
-        RaftEvent::Applied { .. } => vec![Effect::ServeRead {
-            local_token: LocalToken(1),
-            read_index: LogIndex(1),
-            request: ClientRequest::Execute(ClientCommand::Single(Operation::Get {
-                key: "k".into(),
-            })),
-        }],
-        _ => Vec::new(),
-    });
-    let (address, server) = start(actor).await?;
-    assert!(matches!(
-        exchange(address, ping()).await?,
-        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Execution(
-            raft_types::ClientResult::Single(raft_types::OperationResult::Value(value))
-        )) } if value == "v"
-    ));
-    server.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn serve_read_uses_core_status_and_bounds_log_pages() -> TestResult {
-    let config = config()?;
-    let (storage, _) = memory(&config).await?;
-    let actor = actor(config, storage, |event| match event {
-        RaftEvent::ClientReceived {
-            local_token,
-            request: request @ ClientRequest::RequestLog { .. },
-            ..
-        }
-        | RaftEvent::ClientReceived {
-            local_token,
-            request: request @ ClientRequest::ClusterStatus,
-            ..
-        } => vec![Effect::ServeRead {
-            local_token,
-            read_index: LogIndex(0),
-            request,
-        }],
-        _ => Vec::new(),
-    });
-    let (address, server) = start(actor).await?;
-    assert!(matches!(
-        exchange(address, Request::ClusterStatus {}).await?,
-        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Status(status)) }
-            if status.role == Role::Follower
-    ));
-    assert!(matches!(
-        exchange(
-            address,
-            Request::RequestLog {
-                from_index: Some(LogIndex(3)),
-                limit: Some(1000),
-            }
-        )
-        .await?,
-        Response::Ok { result: ResponseResult::Client(raft_types::ClientSuccess::Log(page)) }
-            if page.next_from == Some(LogIndex(100))
-    ));
-    server.abort();
     Ok(())
 }
 

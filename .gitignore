@@ -5,3 +5,4 @@
 .env
 .raft-cli-session.json
 __pycache__/
+.DS_Store
