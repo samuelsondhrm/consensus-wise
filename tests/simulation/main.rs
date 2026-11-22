@@ -2,6 +2,7 @@
 mod elections;
 mod engine;
 mod membership;
+mod partition;
 mod recovery;
 mod replication;
 mod snapshots;

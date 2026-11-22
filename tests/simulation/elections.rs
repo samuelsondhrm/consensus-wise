@@ -36,6 +36,7 @@ pub(crate) struct ElectionCluster {
     pub(crate) leaders: BTreeMap<Term, NodeId>,
     next_wire_id: u64,
     split: bool,
+    response_delays: BTreeMap<(NodeId, NodeId), u64>,
     /// Entries each live state machine applied, in order; reset on restart.
     pub(crate) applied: BTreeMap<NodeId, Vec<LogEntry>>,
     pub(crate) replies: Vec<(NodeId, LocalToken, ClientResponse)>,
@@ -68,6 +69,7 @@ impl ElectionCluster {
             leaders: BTreeMap::new(),
             next_wire_id: 1,
             split,
+            response_delays: BTreeMap::new(),
             applied: BTreeMap::new(),
             replies: Vec::new(),
             isolated: BTreeSet::new(),
@@ -176,6 +178,20 @@ impl ElectionCluster {
         Ok(status.role == Role::Leader
             && status.term == Term(term)
             && self.acknowledged_noops.contains(&(node(id)?, Term(term))))
+    }
+
+    pub(crate) fn partition_2_2(&mut self) {
+        self.split = true;
+    }
+
+    pub(crate) fn heal(&mut self) {
+        self.split = false;
+        self.isolated.clear();
+    }
+
+    pub(crate) fn delay_responses(&mut self, from: &str, to: &str, delay: u64) -> TestResult {
+        self.response_delays.insert((node(from)?, node(to)?), delay);
+        Ok(())
     }
 
     pub(crate) fn run_until(&mut self, done: impl Fn(&Self) -> TestResult<bool>) -> TestResult {
@@ -570,9 +586,14 @@ impl ElectionCluster {
         if !self.connected(owner, &route.caller) {
             return self.time_out(owner.clone(), route);
         }
+        let delay = self
+            .response_delays
+            .get(&(route.caller.clone(), owner.clone()))
+            .copied()
+            .unwrap_or_default();
         self.schedule(
             route.caller,
-            self.sim.now().0 + 2,
+            self.sim.now().0 + 2 + delay,
             RaftEvent::RpcCompleted {
                 rpc_id: route.rpc_id,
                 peer: owner.clone(),

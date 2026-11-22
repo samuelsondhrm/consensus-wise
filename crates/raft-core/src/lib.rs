@@ -110,6 +110,19 @@ impl RaftCore {
             return Vec::new();
         }
         let result = self.handle(event).and_then(|mut effects| {
+            if self.state.role != Role::Leader {
+                for waiter in std::mem::take(&mut self.state.clients).into_values() {
+                    effects.push(Effect::ReplyClient {
+                        local_token: waiter.token,
+                        response: ClientResponse::Error(ClientError {
+                            code: ErrorCode::Unavailable,
+                            message: "leadership changed before the request was applied".into(),
+                            retryable: true,
+                            outcome: Outcome::Unknown,
+                        }),
+                    });
+                }
+            }
             if self.state.read_rounds.values().any(|round| {
                 self.state.role != Role::Leader
                     || round.term != self.state.hard.current_term
@@ -132,7 +145,7 @@ impl RaftCore {
                         response: response.clone(),
                     });
                 }
-                for (local_token, _) in self.state.pending_reads.drain(..) {
+                for (local_token, _, _) in self.state.pending_reads.drain(..) {
                     effects.push(Effect::ReplyClient {
                         local_token,
                         response: response.clone(),
@@ -278,7 +291,9 @@ impl RaftCore {
             && self.state.leader_ready
             && self.state.log.term_at(self.state.commit_index) == Ok(self.state.hard.current_term)
         {
-            self.state.pending_reads.push_back((local_token, request));
+            self.state
+                .pending_reads
+                .push_back((local_token, request, self.state.commit_index));
             return self.start_next_read();
         }
         let command = match request {
@@ -360,7 +375,7 @@ impl RaftCore {
             .retain(|_, waiter| waiter.token != local_token);
         self.state
             .pending_reads
-            .retain(|(token, _)| *token != local_token);
+            .retain(|(token, _, _)| *token != local_token);
         let expired = self
             .state
             .read_rounds
@@ -376,16 +391,18 @@ impl RaftCore {
     fn start_next_read(&mut self) -> Decisions {
         let mut effects = Vec::new();
         while self.state.read_rounds.is_empty() {
-            let Some((token, request)) = self.state.pending_reads.pop_front() else {
+            let Some((token, request, read_index)) = self.state.pending_reads.pop_front() else {
                 break;
             };
             let configuration = self.state.log.effective_configuration().clone();
             let context = ReadContext(self.id()?);
             let votes = [self.config.node_id.clone()].into();
-            if membership::has_quorum(&configuration, &votes) {
+            if membership::has_quorum(&configuration, &votes)
+                && read_index <= self.state.last_applied
+            {
                 effects.push(Effect::ServeRead {
                     local_token: token,
-                    read_index: self.state.commit_index,
+                    read_index,
                     request,
                 });
                 continue;
@@ -395,6 +412,7 @@ impl RaftCore {
                 ReadRound {
                     token,
                     request,
+                    read_index,
                     term: self.state.hard.current_term,
                     configuration: configuration.clone(),
                     votes,
@@ -446,17 +464,29 @@ impl RaftCore {
             return Ok(vec![]);
         }
         round.votes.insert(peer.clone());
-        if !membership::has_quorum(&round.configuration, &round.votes) {
+        self.serve_applied_reads()
+    }
+
+    fn serve_applied_reads(&mut self) -> Decisions {
+        let ready = self.state.read_rounds.iter().find_map(|(context, round)| {
+            (self.state.role == Role::Leader
+                && round.term == self.state.hard.current_term
+                && round.configuration == *self.state.log.effective_configuration()
+                && membership::has_quorum(&round.configuration, &round.votes)
+                && round.read_index <= self.state.last_applied)
+                .then_some(*context)
+        });
+        let Some(context) = ready else {
             return Ok(vec![]);
-        }
+        };
         let round = self
             .state
             .read_rounds
             .remove(&context)
-            .ok_or("missing read round")?;
+            .ok_or("missing ready read round")?;
         let mut effects = vec![Effect::ServeRead {
             local_token: round.token,
-            read_index: self.state.commit_index,
+            read_index: round.read_index,
             request: round.request,
         }];
         effects.extend(self.start_next_read()?);
@@ -484,7 +514,7 @@ impl RaftCore {
         }
         self.state.apply_batches.pop_front();
         self.state.last_applied = through;
-        let mut effects = vec![];
+        let mut effects = self.serve_applied_reads()?;
         for AppliedEntry { index, result } in results {
             let Some(waiter) = self.state.clients.remove(&index) else {
                 continue;
@@ -725,6 +755,16 @@ impl RaftCore {
             .effective_configuration()
             .voters
             .contains_key(&self.config.node_id)
+        {
+            return Ok(vec![timer]);
+        }
+        // Wait out a slow self-vote fsync: a new term would discard it and never request votes.
+        if self.state.role == Role::Candidate
+            && self.state.pending.values().any(|pending| {
+                matches!(pending.action, Continuation::Campaign)
+                    && pending.term == self.state.hard.current_term
+                    && pending.epoch == self.state.epoch
+            })
         {
             return Ok(vec![timer]);
         }
@@ -1343,6 +1383,136 @@ mod overflow_tests {
             }),
         });
         assert!(matches!(effects.as_slice(), [Effect::StopNode { .. }]));
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod read_authority_tests {
+    use super::*;
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn effective_configuration_change_cancels_a_quorum_ready_read() -> Result<(), String> {
+        let node = |id: &str| NodeId::try_from(id.to_owned()).map_err(|error| error.to_string());
+        let mut configuration = raft_types::Configuration {
+            index: LogIndex(0),
+            voters: ["n1", "n2", "n3"]
+                .into_iter()
+                .map(|id| Ok((node(id)?, format!("{id}:1"))))
+                .collect::<Result<_, String>>()?,
+        };
+        let mut core = RaftCore::new(
+            raft_types::RecoveredState {
+                hard_state: HardState::default(),
+                snapshot: None,
+                log: vec![],
+                initial_configuration: configuration.clone(),
+            },
+            CoreConfig {
+                node_id: node("n1")?,
+                election_timer: election::ElectionTimer {
+                    generation: TimerGeneration(1),
+                    deadline: LogicalTime(10),
+                },
+                snapshot_trigger_entries: u64::MAX,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let leader = node("n1")?;
+        core.state.hard.current_term = Term(1);
+        core.state.role = Role::Leader;
+        core.state.leader = Some(leader);
+        core.state.leader_ready = true;
+        core.state
+            .log
+            .append(&[raft_types::LogEntry {
+                index: LogIndex(1),
+                term: Term(1),
+                payload: raft_types::LogPayload::Noop,
+            }])
+            .map_err(|error| error.to_string())?;
+        core.state.commit_index = LogIndex(1);
+        core.state.durable_end = LogIndex(1);
+        core.state.apply_requested = LogIndex(1);
+
+        let read = core.step(RaftEvent::ClientReceived {
+            local_token: LocalToken(70),
+            key: RequestKey {
+                client_id: "reader".into(),
+                request_id: "70".into(),
+            },
+            request: ClientRequest::ClusterStatus,
+            deadline: LogicalTime(10_000),
+        });
+        let (rpc_id, generation, context) = read
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::SendRpc {
+                    rpc_id,
+                    generation,
+                    peer,
+                    message: RpcRequest::Append(append),
+                    ..
+                } if peer.as_ref() == "n2" => Some((*rpc_id, *generation, append.read_context?)),
+                _ => None,
+            })
+            .ok_or("missing read probe")?;
+        let pending_apply = core.step(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node("n2")?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(0),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: Some(context),
+            })),
+        });
+        assert!(
+            !pending_apply
+                .iter()
+                .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+        );
+
+        configuration.index = LogIndex(2);
+        configuration.voters.insert(node("n4")?, "n4:1".into());
+        core.state
+            .log
+            .append(&[raft_types::LogEntry {
+                index: LogIndex(2),
+                term: Term(1),
+                payload: raft_types::LogPayload::ConfigChange {
+                    key: RequestKey {
+                        client_id: "admin".into(),
+                        request_id: "1".into(),
+                    },
+                    change: raft_types::ConfigurationChange::Add {
+                        member: raft_types::Member {
+                            node_id: node("n4")?,
+                            address: "n4:1".into(),
+                        },
+                    },
+                    resulting_configuration: configuration,
+                },
+            }])
+            .map_err(|error| error.to_string())?;
+        let cancelled = core.step(RaftEvent::ClientExpired {
+            local_token: LocalToken(999),
+        });
+        assert!(cancelled.iter().any(|effect| matches!(effect,
+            Effect::ReplyClient {
+                local_token: LocalToken(70),
+                response: ClientResponse::Error(error),
+            } if error.outcome == Outcome::NotSubmitted)));
+        assert!(
+            !cancelled
+                .iter()
+                .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+        );
         Ok(())
     }
 }

@@ -28,10 +28,11 @@ The intended system follows these specifications:
 The current implementation provides shared contracts, persistence-gated election
 transitions, durable log replication and committed writes/transactions, complete
 retry-result caching, deterministic simulation, memory/file WAL and snapshot
-storage, a TCP actor runtime, and a four-node Compose deployment. Read
-authority and runtime read serving are implemented, as are snapshot creation,
-log compaction and chunked snapshot transfer to lagging followers. Membership
-changes remain incomplete.
+storage, a TCP actor runtime, and a four-node Compose deployment. Standalone
+reads are confirmed by a fresh quorum, and retrying a write or transaction with
+the same request key and command returns its original result. Snapshot
+creation, log compaction and chunked snapshot transfer to lagging followers are
+implemented. Membership changes remain incomplete.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -76,10 +77,12 @@ cargo run -p raft-cli --locked -- --node 127.0.0.1:7001 execute set example valu
 The server locks its data directory, recovers the on-disk Raft state, then
 serves TCP. On macOS and Linux, Ctrl+C or SIGTERM requests an orderly shutdown.
 The actor supplies randomized election delays to core on startup and subsequent
-resets. Followers reply with `not_leader`. Leaders replicate and apply writes and
-transactions. Standalone reads and diagnostics wait for fresh quorum authority
-and the required applied index. Membership
-requests also require their staging and reconfiguration lifecycle.
+resets. Followers reply with `not_leader`. Leaders acknowledge writes and
+transactions after commitment and local application. Standalone `ping`, `get`,
+`strln`, `request-log` and `cluster-status` wait for fresh quorum authority and
+the required applied index. With only two of the four voters reachable, the
+leader cannot commit fresh writes or serve fresh reads. Membership requests also
+require their staging and reconfiguration lifecycle.
 
 The CLI takes its request key from a locked session file (`--session`, default
 `.raft-cli-session.json`) and prints it to stderr. It follows `not_leader` hints with
@@ -94,7 +97,8 @@ cargo run -p raft-server --locked -- --config configs/node.example.json --check-
 This check-only command exits successfully for valid configuration without
 starting the runtime. See [configuration](configs/README.md) for validation rules.
 
-The server tests cover disk recovery and process restart.
+The server tests cover leader failover, vote durability, and WAL recovery when a
+restarted node catches up to the new leader.
 
 ```sh
 cargo test -p raft-server --test config --locked
@@ -116,6 +120,9 @@ To run the deterministic simulator separately:
 ```sh
 cargo test -p raft-core --test simulation --locked
 ```
+
+The simulator exercises 2+2 and 3+1 partitions, delayed replies and catch-up
+after healing without relying on real election timer races.
 
 ## Team and task allocation
 

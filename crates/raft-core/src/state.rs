@@ -49,7 +49,7 @@ pub(crate) struct State {
     pub snapshot_requests: BTreeMap<RequestKey, LogPayload>,
     pub snapshot_meta: Option<SnapshotMeta>,
     pub read_rounds: BTreeMap<ReadContext, ReadRound>,
-    pub pending_reads: VecDeque<(LocalToken, ClientRequest)>,
+    pub pending_reads: VecDeque<(LocalToken, ClientRequest, LogIndex)>,
     /// End indexes of committed batches awaiting ordered apply acknowledgements.
     pub apply_batches: VecDeque<LogIndex>,
     /// The one create or install awaiting its storage completion.
@@ -102,6 +102,7 @@ pub(crate) struct ClientWaiter {
 pub(crate) struct ReadRound {
     pub token: LocalToken,
     pub request: ClientRequest,
+    pub read_index: LogIndex,
     pub term: Term,
     pub configuration: Configuration,
     pub votes: BTreeSet<NodeId>,
