@@ -5,8 +5,8 @@ storage-side snapshot publication and recovery. Implementations are in
 `raft-core/src/log.rs` and `raft-storage`. Memory and file backends share WAL
 validation and snapshot helpers. `RaftCore::step` uses the replication helpers
 for log matching, peer progress and commitment. The runtime worker calls the
-synchronous snapshot publication and read APIs. Core snapshot staging and
-transfer are pending.
+synchronous snapshot publication and read APIs. Core triggers snapshots and
+transfers them to lagging followers (see Snapshot transfer below).
 
 ## Logical log
 
@@ -231,8 +231,8 @@ Pure functions; term handling and effect plumbing stay in the core facade.
   and serialized reconfiguration. `ClientExpired` drops the waiter, never the entry.
 - Runtime: `ApplyCommitted` applies each entry to the KV state machine in order and
   returns one `Applied`; an apply error stops the node.
-- Compacted peers receive no replication batch because snapshot catch-up is
-  unavailable. In-flight duplicate proposals are not coalesced; application dedup
+- Peers whose next entry is compacted receive the snapshot instead (see Snapshot
+  transfer). In-flight duplicate proposals are not coalesced; application dedup
   prevents repeated mutation and preserves the original result.
 
 ## Runtime boundary
@@ -242,5 +242,37 @@ Persist effects are submitted FIFO; receipts identify the exact batch. A WAL
 persistence error is fail-stop. Snapshot validation failures are `InvalidBatch`
 and do not publish; storage I/O and corruption errors remain fatal. Snapshot
 publication, manifest/hash validation, WAL checkpointing,
-compaction and chunk reads are provided by the storage backends. Core/runtime snapshot
-creation, transfer and installation are unavailable end to end.
+compaction and chunk reads are provided by the storage backends. Snapshot effects
+run one at a time; their completion reaches core before any other event.
+
+## Snapshot transfer
+
+- Trigger: after an `Applied` acknowledgement, every node emits `CreateSnapshot`
+  at `last_applied` once at least `snapshot_trigger_entries` applied entries sit
+  above the boundary, no apply batch is outstanding and no snapshot effect is
+  pending. `SnapshotPrepared` moves the core boundary with the storage rule
+  (keep the suffix when the boundary term matches) and keeps request keys of the
+  compacted entries for conflict checks.
+- Leader: a peer whose next entry is compacted gets the published snapshot. Core
+  emits `ReadSnapshotChunk { effect_id, snapshot_id, offset }`; the runtime reads
+  at most `limits.snapshot_chunk_bytes` and returns `SnapshotChunkRead`. Core
+  sends the chunk as base64 with `done` set on the last byte. One chunk is in
+  flight per peer. The reply's `next_offset` selects the next chunk; a lost RPC
+  resends from the last acknowledged offset on the next heartbeat. A read error
+  other than I/O or corruption (for example, a superseded snapshot) restarts the
+  transfer from offset 0 with the current snapshot. `installed=true` sets the
+  peer's match index to the boundary and resumes appends.
+- Follower: chunks are staged in order; offset 0 restarts staging. A gap, a
+  repeated chunk or invalid base64 is answered with `accepted=false` and the
+  staged length, so the leader resumes there. A snapshot already covered by the
+  commit index is answered `installed=true` without installing. The last chunk
+  becomes `InstallSnapshot` only when no WAL write, apply batch or other snapshot
+  is outstanding; otherwise the leader resends it. The reply waits for
+  `SnapshotInstalled`: success moves the boundary, commit and applied indexes and
+  replaces the request keys from the snapshot; a validation rejection answers
+  `accepted=false, next_offset=0`.
+
+Verification: `cargo test -p raft-core --test simulation --locked snapshots`
+covers compaction on every node, catch-up of a follower behind the compacted log,
+restart from the installed snapshot, and a lost reply resumed from the follower's
+offset.

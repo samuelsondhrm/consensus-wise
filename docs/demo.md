@@ -53,9 +53,9 @@ retry. Use separate `--session` paths for the two concurrent clients.
    through the joiner and the leader. Run concurrent remove/add requests
    and the two writes from the course sequence. Confirm the membership
    changes serialized while writes proceeded.
-6. Show the atomic-transaction fixture. Once peer snapshot transfer is
-   available, demonstrate a lagging peer catching up after compaction and
-   verify KV and dedup after restart.
+6. Show the atomic-transaction fixture. Stop one follower, write more than
+   `limits.snapshot_trigger_entries` entries, restart it and show it catching
+   up through a snapshot after compaction; verify KV and dedup after restart.
 7. Remove fault rules and stop the cluster. Repeat from a clean checkout
    with the other team members before final sign-off.
 
