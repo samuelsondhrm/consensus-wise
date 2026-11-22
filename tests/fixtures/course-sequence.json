@@ -15,5 +15,12 @@
   {"args":["execute","del","1"],"stdout":["\"ABC\""]},
   {"args":["execute","get","1"],"stdout":["\"\""]},
   {"args":["execute","strln","1"],"stdout":["0"]},
-  {"args":["transaction","--file","tests/fixtures/course-transaction.json"],"stdout":["OK","OK","\"12\""]}
+  {"args":["transaction","--file","tests/fixtures/course-transaction.json"],"stdout":["OK","OK","\"12\""]},
+  {"args":["execute","set","3",""],"stdout":["OK"]},
+  {"args":["execute","append","3","UwU"],"stdout":["OK"]},
+  {"args":["execute","append","4","Onii-Chan"],"stdout":["OK"]},
+  {"args":["execute","append","4","Daisuki"],"stdout":["OK"]},
+  {"args":["execute","get","3"],"stdout":["\"UwU\""]},
+  {"args":["execute","get","4"],"stdout":["\"Onii-ChanDaisuki\""]},
+  {"args":["execute","strln","4"],"stdout":["16"]}
 ]
