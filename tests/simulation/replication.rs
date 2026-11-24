@@ -1,7 +1,8 @@
 //! Replication through four real cores: commitment, apply, catch-up and repair.
 use raft_types::{
-    ClientCommand, ClientRequest, ClientResponse, ClientSuccess, LocalToken, LogEntry, LogPayload,
-    LogicalTime, Operation, Outcome, RaftEvent, RequestKey, Role,
+    ClientCommand, ClientRequest, ClientResponse, ClientResult, ClientSuccess, LocalToken,
+    LogEntry, LogPayload, LogicalTime, Operation, OperationResult, Outcome, RaftEvent, RequestKey,
+    Role,
 };
 use std::collections::BTreeSet;
 
@@ -10,17 +11,14 @@ use crate::support::node;
 
 const NODES: [&str; 4] = ["n1", "n2", "n3", "n4"];
 
-fn write(token: u64) -> RaftEvent {
+fn write(token: u64, command: ClientCommand) -> RaftEvent {
     RaftEvent::ClientReceived {
         local_token: LocalToken(token),
         key: RequestKey {
             client_id: "writer".into(),
             request_id: token.to_string(),
         },
-        request: ClientRequest::Execute(ClientCommand::Single(Operation::Set {
-            key: format!("k{token}"),
-            value: "v".into(),
-        })),
+        request: ClientRequest::Execute(command),
         deadline: LogicalTime(u64::MAX),
     }
 }
@@ -28,7 +26,11 @@ fn write(token: u64) -> RaftEvent {
 fn submit(cluster: &mut ElectionCluster, to: &str, tokens: &[u64]) -> TestResult {
     let at = cluster.sim.now().0 + 1;
     for &token in tokens {
-        cluster.schedule(node(to)?, at, write(token))?;
+        let command = ClientCommand::Single(Operation::Set {
+            key: format!("k{token}"),
+            value: "v".into(),
+        });
+        cluster.schedule(node(to)?, at, write(token, command))?;
     }
     Ok(())
 }
@@ -63,25 +65,6 @@ fn tokens(range: std::ops::RangeInclusive<u64>) -> BTreeSet<u64> {
     range.collect()
 }
 
-/// Every pair of state machines applied the same entries up to the shorter one.
-fn applied_prefixes_agree(cluster: &ElectionCluster) -> TestResult {
-    for a in NODES {
-        for b in NODES {
-            let (Some(x), Some(y)) = (
-                cluster.applied.get(&node(a)?),
-                cluster.applied.get(&node(b)?),
-            ) else {
-                continue;
-            };
-            cluster.check(
-                x.iter().zip(y).all(|(a, b)| a == b),
-                &format!("{a} and {b} applied different entries"),
-            )?;
-        }
-    }
-    Ok(())
-}
-
 /// The durable leader of the highest term; a cut-off stale leader may still exist.
 fn leader(cluster: &ElectionCluster) -> TestResult<Option<&'static str>> {
     let mut best = None;
@@ -101,14 +84,33 @@ fn leader(cluster: &ElectionCluster) -> TestResult<Option<&'static str>> {
 fn writes_commit_on_quorum_and_every_node_applies_the_same_prefix() -> TestResult {
     let mut cluster = ElectionCluster::new(false)?;
     cluster.run_until(|c| c.durable_leader("n1", 1))?;
-    submit(&mut cluster, "n1", &[1, 2, 3])?;
+    submit(&mut cluster, "n1", &[1, 2])?;
+    let transaction = ClientCommand::Transaction(vec![
+        Operation::Append {
+            key: "k1".into(),
+            value: "!".into(),
+        },
+        Operation::Get { key: "k1".into() },
+    ]);
+    cluster.schedule(node("n1")?, cluster.sim.now().0 + 1, write(3, transaction))?;
     cluster.run_until(|c| {
         Ok(successes(c) == tokens(1..=3)
             && NODES
                 .iter()
                 .all(|id| applied_writes(c, id).is_ok_and(|w| w == tokens(1..=3))))
     })?;
-    applied_prefixes_agree(&cluster)?;
+    let expected =
+        ClientResponse::Success(ClientSuccess::Execution(ClientResult::Transaction(vec![
+            OperationResult::Ok {},
+            OperationResult::Value("v!".into()),
+        ])));
+    cluster.check(
+        cluster
+            .replies
+            .iter()
+            .any(|(_, token, reply)| *token == LocalToken(3) && *reply == expected),
+        "transaction did not observe its own append to the preceding write",
+    )?;
     cluster.check(
         cluster
             .replies
@@ -138,8 +140,7 @@ fn isolated_follower_misses_writes_then_catches_up() -> TestResult {
         "isolated follower applied writes",
     )?;
     cluster.isolated.clear();
-    cluster.run_until(|c| Ok(applied_writes(c, "n4")? == tokens(1..=3)))?;
-    applied_prefixes_agree(&cluster)
+    cluster.run_until(|c| Ok(applied_writes(c, "n4")? == tokens(1..=3)))
 }
 
 #[test]
@@ -162,7 +163,6 @@ fn stale_leader_suffix_is_truncated_and_its_waiter_gets_unknown() -> TestResult 
                 .iter()
                 .any(|(owner, token, _)| owner.as_ref() == "n1" && token.0 == 1))
     })?;
-    applied_prefixes_agree(&cluster)?;
     for id in NODES {
         cluster.check(
             !applied_writes(&cluster, id)?.contains(&1),
@@ -194,6 +194,5 @@ fn restarted_follower_replays_committed_prefix_from_durable_log() -> TestResult 
     )?;
     submit(&mut cluster, "n1", &[3])?;
     // The fresh state machine re-applies the whole committed prefix once.
-    cluster.run_until(|c| Ok(applied_writes(c, "n3")? == tokens(1..=3)))?;
-    applied_prefixes_agree(&cluster)
+    cluster.run_until(|c| Ok(applied_writes(c, "n3")? == tokens(1..=3)))
 }

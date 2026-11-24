@@ -1,9 +1,9 @@
+use kv_state_machine::{KvStateMachine, StateMachine};
 use raft_storage::{MemoryStorage, SnapshotChunk, Storage, snapshot_meta};
 use raft_types::{
-    AppliedEntry, ApplyResult, ClientResponse, ClientResult, DedupRecord, Effect, EffectId,
-    LocalToken, LogEntry, LogPayload, LogicalTime, Millis, NodeId, OperationResult, PersistBatch,
-    RaftEvent, Role, RpcId, RpcRequest, RpcResponse, StateMachineSnapshot, Term, TimerGeneration,
-    TimerKind, TransportError, VoteResponse,
+    AppliedEntry, ClientResponse, Effect, EffectId, LocalToken, LogEntry, LogPayload, LogicalTime,
+    Millis, NodeId, PersistBatch, RaftEvent, Role, RpcId, RpcRequest, RpcResponse, Term,
+    TimerGeneration, TimerKind, TransportError, VoteResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -28,6 +28,7 @@ struct ReturnRoute {
 pub(crate) struct ElectionCluster {
     pub(crate) sim: Simulator,
     storage: BTreeMap<NodeId, MemoryStorage>,
+    kv: BTreeMap<NodeId, KvStateMachine>,
     returns: BTreeMap<(NodeId, RpcId), ReturnRoute>,
     pending: BTreeMap<(NodeId, EffectId), PersistBatch>,
     acknowledged_votes: BTreeSet<(NodeId, Term, NodeId)>,
@@ -61,6 +62,7 @@ impl ElectionCluster {
         let mut cluster = Self {
             sim: Simulator::default(),
             storage: BTreeMap::new(),
+            kv: BTreeMap::new(),
             returns: BTreeMap::new(),
             pending: BTreeMap::new(),
             acknowledged_votes: BTreeSet::new(),
@@ -91,6 +93,9 @@ impl ElectionCluster {
                 core_with(id, storage.recover()?, snapshot_trigger_entries)?,
             );
             cluster.storage.insert(id_node.clone(), storage);
+            cluster
+                .kv
+                .insert(id_node.clone(), KvStateMachine::default());
             cluster.schedule(
                 id_node,
                 deadline,
@@ -135,14 +140,18 @@ impl ElectionCluster {
         let storage = self.storage.get_mut(&id).ok_or("storage missing")?;
         storage.crash();
         let recovered = storage.recover()?;
+        let mut kv = KvStateMachine::default();
         // The state machine restarts from the recovered snapshot, if any.
         if let Some(snapshot) = &recovered.snapshot {
+            kv.restore_snapshot(snapshot.state_machine.clone())?;
             let entries = self
                 .snapshots
                 .get(&snapshot.meta.snapshot_id)
                 .ok_or("recovered an unknown snapshot")?;
             self.applied.insert(id.clone(), entries.clone());
         }
+        self.kv.insert(id.clone(), kv);
+        self.check_applied(&id)?;
         self.sim.add_node(
             id.clone(),
             core_with(id.as_ref(), recovered, self.snapshot_trigger_entries)?,
@@ -166,6 +175,7 @@ impl ElectionCluster {
             .retain(|(owner, _), route| *owner != id && route.caller != id);
         self.pending.retain(|(owner, _), _| *owner != id);
         self.applied.remove(&id);
+        self.kv.remove(&id);
         Ok(())
     }
 
@@ -322,11 +332,16 @@ impl ElectionCluster {
                 let storage = self.storage.get_mut(&owner).ok_or("storage missing")?;
                 let result = storage.publish_snapshot(&meta, &bytes);
                 if result.is_ok() {
+                    self.kv
+                        .get_mut(&owner)
+                        .ok_or("state machine missing")?
+                        .restore_snapshot(serde_json::from_slice(&bytes)?)?;
                     let entries = self
                         .snapshots
                         .get(&meta.snapshot_id)
                         .ok_or("installed an unknown snapshot")?;
                     self.applied.insert(owner.clone(), entries.clone());
+                    self.check_applied(&owner)?;
                 }
                 self.complete_now(
                     &owner,
@@ -359,7 +374,7 @@ impl ElectionCluster {
         Ok(())
     }
 
-    /// Captures the applied entries the way the runtime captures its KV.
+    /// Capture the KV state at the boundary requested by core.
     fn create_snapshot(
         &mut self,
         owner: &NodeId,
@@ -368,31 +383,21 @@ impl ElectionCluster {
         term: Term,
         configuration: raft_types::Configuration,
     ) -> TestResult {
-        let entries = self.applied.get(owner).cloned().unwrap_or_default();
-        if entries.last().map(|entry| entry.index) != Some(through_index) {
+        let kv = self.kv.get(owner).ok_or("state machine missing")?;
+        if kv.last_applied() != through_index {
             return Err(
                 format!("{owner:?} snapshot at {through_index:?} is not the applied end").into(),
             );
         }
-        let dedup = entries
-            .iter()
-            .filter_map(|entry| match &entry.payload {
-                LogPayload::Client { key, .. } => Some(DedupRecord {
-                    key: key.clone(),
-                    payload: entry.payload.clone(),
-                    result: ApplyResult::Client(ClientResult::Single(OperationResult::Ok {})),
-                }),
-                _ => None,
-            })
-            .collect();
-        let bytes = serde_json::to_vec(&StateMachineSnapshot {
-            last_applied: through_index,
-            values: BTreeMap::new(),
-            dedup,
-        })?;
+        let bytes = serde_json::to_vec(&kv.export_snapshot()?)?;
         let meta = snapshot_meta(through_index, term, configuration, &bytes);
         let storage = self.storage.get_mut(owner).ok_or("storage missing")?;
         let result = storage.publish_snapshot(&meta, &bytes);
+        let entries = self
+            .applied
+            .get(owner)
+            .cloned()
+            .ok_or("applied prefix missing")?;
         self.snapshots.insert(meta.snapshot_id.clone(), entries);
         self.complete_now(
             owner,
@@ -413,26 +418,19 @@ impl ElectionCluster {
         self.run_effects(owner, effects)
     }
 
-    /// Records applied entries in order and reports placeholder results back.
+    /// Apply committed entries in order and return the actual application results.
     fn apply(&mut self, owner: &NodeId, entries: Vec<LogEntry>, now: u64) -> TestResult {
-        let mut results = Vec::new();
+        let mut results = Vec::with_capacity(entries.len());
+        let kv = self.kv.get_mut(owner).ok_or("state machine missing")?;
+        let applied = self.applied.entry(owner.clone()).or_default();
         for entry in entries {
-            let applied = self.applied.entry(owner.clone()).or_default();
-            let expected = applied.last().map_or(1, |e| e.index.0 + 1);
-            if entry.index.0 != expected {
-                return Err(format!("{owner:?} applied {:?} out of order", entry.index).into());
-            }
             results.push(AppliedEntry {
                 index: entry.index,
-                result: match entry.payload {
-                    LogPayload::Client { .. } => {
-                        ApplyResult::Client(ClientResult::Single(OperationResult::Ok {}))
-                    }
-                    _ => ApplyResult::Noop,
-                },
+                result: kv.apply(entry.index, &entry.payload)?,
             });
             applied.push(entry);
         }
+        self.check_applied(owner)?;
         let through_index = results.last().ok_or("empty apply")?.index;
         self.schedule(
             owner.clone(),
@@ -442,6 +440,35 @@ impl ElectionCluster {
                 results,
             },
         )?;
+        Ok(())
+    }
+
+    fn check_applied(&self, owner: &NodeId) -> TestResult {
+        let prefix = self.applied.get(owner).map_or(&[][..], Vec::as_slice);
+        let state = self.kv.get(owner).ok_or("state machine missing")?;
+        let mut equal_index = None;
+        for (peer, other) in &self.kv {
+            if peer == owner {
+                continue;
+            }
+            let other_prefix = self.applied.get(peer).map_or(&[][..], Vec::as_slice);
+            if !prefix.iter().zip(other_prefix).all(|(a, b)| a == b) {
+                return Err(format!("{owner:?} and {peer:?} applied incompatible prefixes").into());
+            }
+            if state.last_applied() == other.last_applied() {
+                let expected = match &equal_index {
+                    Some(snapshot) => snapshot,
+                    None => equal_index.insert(state.export_snapshot()?),
+                };
+                if *expected != other.export_snapshot()? {
+                    return Err(format!(
+                        "{owner:?} and {peer:?} disagree on application state at {:?}",
+                        state.last_applied()
+                    )
+                    .into());
+                }
+            }
+        }
         Ok(())
     }
 

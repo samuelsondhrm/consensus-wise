@@ -101,24 +101,6 @@ fn rejoin_n4(cluster: &mut ElectionCluster) -> TestResult {
     cluster.run_until(|c| Ok(applied_writes(c, "n4")? == (1..=WRITES).collect()))
 }
 
-fn applied_prefixes_agree(cluster: &ElectionCluster) -> TestResult {
-    for a in NODES {
-        for b in NODES {
-            let (Some(x), Some(y)) = (
-                cluster.applied.get(&node(a)?),
-                cluster.applied.get(&node(b)?),
-            ) else {
-                continue;
-            };
-            cluster.check(
-                x.iter().zip(y).all(|(a, b)| a == b),
-                &format!("{a} and {b} applied different entries"),
-            )?;
-        }
-    }
-    Ok(())
-}
-
 #[test]
 fn applied_entries_trigger_snapshots_that_compact_every_log() -> TestResult {
     let mut cluster = compacted_behind_n4()?;
@@ -141,7 +123,7 @@ fn applied_entries_trigger_snapshots_that_compact_every_log() -> TestResult {
             "compacted entries are still retained",
         )?;
     }
-    applied_prefixes_agree(&cluster)
+    Ok(())
 }
 
 #[test]
@@ -164,7 +146,6 @@ fn follower_behind_the_compacted_log_catches_up_through_a_snapshot() -> TestResu
         "n4 never installed a snapshot",
     )?;
     cluster.check(snapshot_index(&cluster, "n4")? >= 8, "n4 has no snapshot")?;
-    applied_prefixes_agree(&cluster)?;
 
     // The installed snapshot and retained log survive a restart.
     let at = cluster.sim.now().0 + 5000;
@@ -173,8 +154,7 @@ fn follower_behind_the_compacted_log_catches_up_through_a_snapshot() -> TestResu
         cluster.status("n4")?.commit_index.0 >= 8,
         "restart lost the installed snapshot boundary",
     )?;
-    cluster.run_until(|c| Ok(applied_writes(c, "n4")? == (1..=WRITES).collect()))?;
-    applied_prefixes_agree(&cluster)
+    cluster.run_until(|c| Ok(applied_writes(c, "n4")? == (1..=WRITES).collect()))
 }
 
 #[test]
@@ -212,6 +192,5 @@ fn interrupted_snapshot_transfer_resumes_from_the_followers_offset() -> TestResu
             } if peer == &n4 && !reply.accepted && reply.next_offset == 2 * first_chunk)
         }),
         "n4 did not report its resume offset",
-    )?;
-    applied_prefixes_agree(&cluster)
+    )
 }
