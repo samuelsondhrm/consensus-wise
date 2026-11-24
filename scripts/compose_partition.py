@@ -53,22 +53,25 @@ def probe_connections(nodes, left, right):
 def partition(nodes, left, right):
     modified = []
     try:
-        for side, opponents in ((left, right), (right, left)):
-            ips = [nodes[node][1] for node in opponents]
-            for node in side:
-                container = nodes[node][0]
-                modified.append(container)
-                # Only this disposable node's network namespace is modified.
-                result = tool(
-                    container, "sh", "-ec", f'''
-iptables -w 1 -N {CHAIN}
-iptables -w 1 -I OUTPUT -j {CHAIN}
-for peer in "$@"; do iptables -w 1 -A {CHAIN} -d "$peer" -p tcp -j DROP; done
+        ips = [nodes[node][1] for node in left]
+        # Cut both directions on one side so the isolated leader cannot see a newer term mid-setup.
+        for node in right:
+            container = nodes[node][0]
+            modified.append(container)
+            result = tool(
+                container, "sh", "-ec", f'''
+{{
+    printf '%s\\n' '*filter' ':{CHAIN} - [0:0]'
+    for peer in "$@"; do
+        printf '%s\\n' "-A {CHAIN} -p tcp -s $peer -j DROP" "-A {CHAIN} -p tcp -d $peer -j DROP"
+    done
+    printf '%s\\n' '-I INPUT -j {CHAIN}' '-I OUTPUT -j {CHAIN}' COMMIT
+}} | iptables-restore --noflush
 ''',
-                    "partition-on", *ips, net_admin=True,
-                )
-                if result.returncode != 0:
-                    raise RuntimeError(f"Cannot partition {node}: {result.stderr}")
+                "partition-on", *ips, net_admin=True,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(f"Cannot partition {node}: {result.stderr}")
         probe_connections(nodes, left, right)
         yield
     finally:
@@ -76,9 +79,11 @@ for peer in "$@"; do iptables -w 1 -A {CHAIN} -d "$peer" -p tcp -j DROP; done
         for container in modified:
             result = tool(
                 container, "sh", "-ec", f'''
-if iptables -w 1 -C OUTPUT -j {CHAIN} 2>/dev/null; then
-    iptables -w 1 -D OUTPUT -j {CHAIN}
-fi
+for hook in INPUT OUTPUT; do
+    if iptables -w 1 -C "$hook" -j {CHAIN} 2>/dev/null; then
+        iptables -w 1 -D "$hook" -j {CHAIN}
+    fi
+done
 if iptables -w 1 -S {CHAIN} >/dev/null 2>&1; then
     iptables -w 1 -F {CHAIN}
     iptables -w 1 -X {CHAIN}

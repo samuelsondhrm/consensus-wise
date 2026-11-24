@@ -31,12 +31,12 @@ docker build -f deploy/Dockerfile.faults -t consensus-wise-faults:local .
 python3 scripts/compose_partition.py
 ```
 
-The partition test borrows each disposable node's Linux network namespace
-and grants `NET_ADMIN` only to short-lived tooling containers. It checks
-individual TCP paths before verifying 2+2 and 3+1 write behavior, removes
-its rules, and verifies all replicas apply new writes after healing.
-The scenarios verify that minority nodes cannot complete standalone reads
-and that the majority confirms reads through the same core authority gate.
+The partition test grants `NET_ADMIN` only to short-lived tooling containers.
+It installs inbound and outbound TCP drops together in each affected disposable
+node's network namespace. Filtering on one side is enough to cut both directions
+without letting a higher-term RPC reach the isolated leader midway through setup.
+The test checks all TCP paths, verifies read and write behavior under 2+2 and
+3+1 splits, and checks suffix repair and restart after removing its rules.
 
 For impairment rehearsal, use the same fault-tool image and provide a JSON
 profile with a `source` string and `arguments` array. The array contains the
