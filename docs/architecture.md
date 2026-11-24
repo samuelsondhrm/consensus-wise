@@ -4,8 +4,8 @@ The core implements durability-gated elections, log replication, commitment and
 committed-entry apply work (see `docs/storage.md`). The runtime actor connects the
 TCP adapter to core events, the storage worker and the KV state machine. Core
 authorizes reads and runtime waits for application before answering. Core
-triggers snapshots and transfers them to lagging followers (see
-`docs/storage.md`). Membership changes remain separate integration work.
+triggers snapshots and transfers them to lagging followers and staged learners.
+It serializes membership changes using configurations stored in the log.
 
 ## Dependency direction
 
@@ -90,10 +90,18 @@ propose writes and transactions after their no-op is durable and reply after
 current-term quorum commitment and local application. Core confirms a fresh
 quorum for standalone reads and diagnostics. It captures the commit index before
 probing and emits `ServeRead` once the quorum confirms and application reaches
-that index. Membership requests return Unavailable. WAL persistence failures
-stop the node; recoverable snapshot validation errors do not. A stopped core
-produces no further effects. Local status() is an inspection API, not a public
+that index. WAL persistence failures stop the node; recoverable snapshot
+validation errors do not. Local `status()` is an inspection API, not a public
 read-authority bypass.
+
+A leader waits for a current-term commit before processing the bounded admin
+queue. Additions replicate to one nonvoting learner until it durably reaches
+the captured target; ordinary KV requests continue. One `ConfigChange` entry
+changes one voter. The latest log configuration takes effect on append and its
+quorum commits the change; truncation restores the previous configuration. A
+removed leader stops leading at commit and can deliver the result after apply.
+Retries return the original configuration from the retained log or snapshot
+after a fresh quorum check, without adding another configuration entry.
 
 Storage and application traits have explicit unavailable defaults, implemented by
 UnavailableStorage and UnavailableStateMachine. The TCP adapter exchanges
@@ -184,6 +192,7 @@ The actor defaults to one JSON object per stderr line. Each record carries
 | `timer_armed`, `timer_fired` | Timer kind and generation with the configured delay or elapsed logical time in milliseconds. |
 | `storage_submitted`, `storage_completed` | `effect_id`, with `during_shutdown` and any storage error on completion. |
 | `entries_applied` | Entry indexes and request identities, plus post-apply core status. |
+| `membership_staged`, `membership_proposed`, `membership_committed` | Core status with staged learner and effective/committed configurations. |
 | `snapshot_completed` | Publication type, effect ID, snapshot ID and boundary, with any error. |
 | `storage_shutdown_failed` | Error returned while draining or joining the worker. |
 

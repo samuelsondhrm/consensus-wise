@@ -30,9 +30,9 @@ transitions, durable log replication and committed writes/transactions, complete
 retry-result caching, deterministic simulation, memory/file WAL and snapshot
 storage, a TCP actor runtime, and a four-node Compose deployment. Standalone
 reads are confirmed by a fresh quorum, and retrying a write or transaction with
-the same request key and command returns its original result. Snapshot
-creation, log compaction and chunked snapshot transfer to lagging followers are
-implemented. Membership changes remain incomplete.
+the same request key and command returns its original result. The core supports
+serialized membership changes, log compaction, and chunked snapshot transfer
+to lagging voters and staged learners.
 
 For implementation details, see the [architecture](docs/architecture.md),
 [decisions](docs/decisions.md), [durable elections](docs/elections.md), and
@@ -81,8 +81,9 @@ resets. Followers reply with `not_leader`. Leaders acknowledge writes and
 transactions after commitment and local application. Standalone `ping`, `get`,
 `strln`, `request-log` and `cluster-status` wait for fresh quorum authority and
 the required applied index. With only two of the four voters reachable, the
-leader cannot commit fresh writes or serve fresh reads. Membership requests also
-require their staging and reconfiguration lifecycle.
+leader cannot commit fresh writes or serve fresh reads. `member add` stages a
+nonvoter until it catches up; `member remove` changes one voter at a time.
+Both return the resulting configuration only after commitment and application.
 
 The CLI takes its request key from a locked session file (`--session`, default
 `.raft-cli-session.json`) and prints it to stderr. It follows `not_leader` hints with

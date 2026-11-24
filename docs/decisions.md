@@ -44,8 +44,9 @@ boundaries and unavailable behavior are described in [architecture](architecture
 - Membership policy uses serialized single-voter changes, not joint consensus.
   The latest log configuration is effective before commitment; truncation restores
   the prior view, and a removed leader steps down when its removal commits.
-  Promotion requires nonvoting catch-up. This policy does not imply that the
-  membership request API is available.
+  Caught-up learners become voters only when their configuration entry is
+  appended. Membership retries confirm fresh quorum authority before returning
+  the original applied configuration.
 - String length counts Unicode scalar values; a missing key has length zero.
 - Public standalone reads and diagnostics require a fresh leader-authority barrier.
   Membership changes require their own serialized staging and reconfiguration

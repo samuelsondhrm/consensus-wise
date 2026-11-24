@@ -49,14 +49,30 @@ docker compose -f deploy/compose.yaml logs node-5
 docker compose -f deploy/compose.yaml restart node-5
 ```
 
-Starting or restarting the container leaves the original voter set intact.
-Promotion through `member add` and snapshot catch-up require consensus and
-replication support. The joiner smoke test starts a disposable Compose
-project, verifies that the joiner stays a follower and denies a vote, and
-repeats the startup check with the same volume after restart.
+Starting the container does not change the voter set. Add the joiner explicitly
+from a separate client, then verify that a log query through it redirects to
+the leader:
+
+```sh
+docker compose -f deploy/compose.yaml run --rm -T client \
+  --node node-1:7000 --node node-2:7000 --node node-3:7000 --node node-4:7000 \
+  member add node-5 node-5:7000
+docker compose -f deploy/compose.yaml run --rm -T client \
+  --node node-5:7000 request-log --limit 10
+```
+
+Wait for catch-up if the joiner has not learned the leader hint yet. Membership
+replies contain the committed configuration. A stopped or restarted voter keeps
+its identity and membership. To remove a voter, use `member remove NODE_ID`;
+if removing the leader interrupts the reply, retry with the printed request key.
+
+The joiner smoke test covers startup without admission. The membership scenario
+also covers serialized add/remove under writes, the joiner's redirect, and
+leader removal followed by retry on the new leader.
 
 ```sh
 python3 scripts/compose_joiner.py
+python3 scripts/compose_membership.py
 ```
 
 Include `--profile joiners` in `docker compose ... down` to remove the

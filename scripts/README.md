@@ -12,6 +12,7 @@ Build the image and run the integration scenario from the repository root.
 docker compose -f deploy/compose.yaml build node-1
 python3 scripts/compose_failover.py
 python3 scripts/compose_kv.py
+python3 scripts/compose_membership.py
 ```
 
 The failover script creates its own Compose project and volumes, checks a real CLI
@@ -23,6 +24,10 @@ checks all six operations and diagnostics after quorum authority, and disconnect
 reply. It waits for the original append to apply, retries its identity, then
 checks that the value changed once. Each script removes its disposable project
 and volumes.
+The membership script adds the optional joiner while another removal is queued,
+commits two writes during staging, and compares the leader's request log with
+the joiner's redirected query. It removes the active leader and retries with
+the same request key on the successor.
 
 Run the network scenario with the separate fault-tool image.
 

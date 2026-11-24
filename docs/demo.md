@@ -15,6 +15,7 @@ python3 scripts/compose_failover.py
 python3 scripts/compose_kv.py
 docker build -f deploy/Dockerfile.faults -t consensus-wise-faults:local .
 python3 scripts/compose_partition.py
+python3 scripts/compose_membership.py
 ```
 
 These scripts create temporary networks and volumes. The failover script
@@ -22,8 +23,9 @@ identifies the actual leader from apply events, kills it, and checks the
 former leader reuses its volume and applies the same index after restarting.
 The KV script uses two concurrent client sessions, checks transaction results
 and uses the original request key to retry after socket close. The partition
-script checks connectivity, writes and convergence. Keep the terminal output
-and the tested commit ID with the rehearsal evidence.
+script checks connectivity, writes and convergence. The membership script
+checks that writes continue during staging, then compares leader and joiner
+log queries and retries leader removal. Keep the output and tested revision.
 
 To observe a persistent demo cluster interactively, follow the
 [deployment guide](../deploy/README.md). Use the optional dashboards or
@@ -48,11 +50,10 @@ retry. Use separate `--session` paths for the two concurrent clients.
    then continue with length, delete, and append. Bring the old node back
    with the same identity and volume. Show it catch up, then run the keys
    3/4 sequence and inspect the leader's `request-log`.
-5. Once staged membership is available, start a joiner with the same
-   initial voter list, add it, and wait for committed success. Query the log
-   through the joiner and the leader. Run concurrent remove/add requests
-   and the two writes from the course sequence. Confirm the membership
-   changes serialized while writes proceeded.
+5. Start the joiner with the same initial voter list and add it. Query the log
+   through the joiner and leader. Run concurrent remove/add requests and the
+   two writes from the course sequence. Confirm that membership changes commit
+   one at a time while writes proceed.
 6. Show the atomic-transaction fixture. Stop one follower, write more than
    `limits.snapshot_trigger_entries` entries, restart it and show it catching
    up through a snapshot after compaction; verify KV and dedup after restart.
