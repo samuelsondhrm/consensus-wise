@@ -44,6 +44,8 @@ fn config() -> Result<CoreConfig, raft_types::EmptyNodeId> {
             deadline: LogicalTime(900),
         },
         snapshot_trigger_entries: u64::MAX,
+        max_pending_membership: 64,
+        max_membership_bytes: 262_144,
     })
 }
 

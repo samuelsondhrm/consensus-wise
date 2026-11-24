@@ -48,6 +48,16 @@ pub struct Limits {
     pub snapshot_trigger_entries: u64,
 }
 
+impl Limits {
+    pub(crate) fn membership_bytes(&self) -> usize {
+        let chunk = self.snapshot_chunk_bytes.div_ceil(3).saturating_mul(4);
+        let budget = self.max_frame_bytes.saturating_sub(ENVELOPE_RESERVE_BYTES);
+        self.max_command_bytes
+            .min(budget.saturating_sub(chunk))
+            .min(budget / 2)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Timing {

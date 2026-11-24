@@ -85,28 +85,29 @@ impl ElectionCluster {
             ("n3", 1300),
             ("n4", 1500),
         ] {
-            let id_node = node(id)?;
-            let initial = recovered()?;
-            let mut storage = MemoryStorage::new(initial.initial_configuration);
-            cluster.sim.add_node(
-                id_node.clone(),
-                core_with(id, storage.recover()?, snapshot_trigger_entries)?,
-            );
-            cluster.storage.insert(id_node.clone(), storage);
-            cluster
-                .kv
-                .insert(id_node.clone(), KvStateMachine::default());
-            cluster.schedule(
-                id_node,
-                deadline,
-                RaftEvent::TimerFired {
-                    kind: TimerKind::Election,
-                    generation: TimerGeneration(4),
-                    logical_time: LogicalTime(deadline),
-                },
-            )?;
+            cluster.add_node(id, deadline)?;
         }
         Ok(cluster)
+    }
+
+    pub(crate) fn add_node(&mut self, id: &str, deadline: u64) -> TestResult {
+        let id_node = node(id)?;
+        let mut storage = MemoryStorage::new(recovered()?.initial_configuration);
+        self.sim.add_node(
+            id_node.clone(),
+            core_with(id, storage.recover()?, self.snapshot_trigger_entries)?,
+        );
+        self.storage.insert(id_node.clone(), storage);
+        self.kv.insert(id_node.clone(), KvStateMachine::default());
+        self.schedule(
+            id_node,
+            deadline,
+            RaftEvent::TimerFired {
+                kind: TimerKind::Election,
+                generation: TimerGeneration(4),
+                logical_time: LogicalTime(deadline),
+            },
+        )
     }
 
     pub(crate) fn check(&self, condition: bool, message: &str) -> TestResult {
@@ -303,6 +304,7 @@ impl ElectionCluster {
                     local_token,
                     response,
                 } => self.replies.push((owner.clone(), local_token, response)),
+                Effect::EmitEvent { .. } => {}
                 Effect::StopNode { reason } => {
                     return Err(format!("node {owner:?} stopped: {reason}").into());
                 }
@@ -511,23 +513,31 @@ impl ElectionCluster {
             if let Some(core) = self.sim.node(id) {
                 let status = core.status()?;
                 if status.role == Role::Leader {
-                    self.check(
-                        self.acknowledged_votes
-                            .contains(&(id.clone(), status.term, id.clone()))
-                            && self
-                                .delivered_votes
-                                .iter()
-                                .filter(|(candidate, term, _)| {
-                                    candidate == id && *term == status.term
-                                })
-                                .count()
-                                >= 2,
-                        "leader elected before self ACK and two real peer grants arrived",
-                    )?;
                     if let Some(previous) = self.leaders.get(&status.term) {
                         self.check(previous == id, "two different leaders in the same term")?;
+                    } else {
+                        let mut votes: BTreeSet<_> = self
+                            .delivered_votes
+                            .iter()
+                            .filter(|(candidate, term, _)| candidate == id && *term == status.term)
+                            .map(|(_, _, voter)| voter.clone())
+                            .collect();
+                        let durable_self_vote = self.acknowledged_votes.contains(&(
+                            id.clone(),
+                            status.term,
+                            id.clone(),
+                        ));
+                        votes.insert(id.clone());
+                        self.check(
+                            durable_self_vote
+                                && raft_core::membership::has_quorum(
+                                    &status.effective_configuration,
+                                    &votes,
+                                ),
+                            "leader elected before durable votes formed a quorum",
+                        )?;
+                        self.leaders.insert(status.term, id.clone());
                     }
-                    self.leaders.insert(status.term, id.clone());
                 }
             }
         }

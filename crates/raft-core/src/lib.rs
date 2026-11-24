@@ -15,12 +15,12 @@ use log::LogError;
 use raft_types::{
     AppendResponse, AppliedEntry, ApplyResult, ClientCommand, ClientError, ClientRequest,
     ClientResponse, ClientSuccess, EffectId, ErrorCode, HardState, InstallSnapshotResponse,
-    LocalToken, LogIndex, LogView, LogViewEntry, LogicalTime, Millis, NodeId, Operation, Outcome,
-    PersistBatch, ReadContext, RequestKey, Role, RpcId, RpcRequest, RpcResponse, Term,
-    TimerGeneration, TimerKind, VoteResponse,
+    LocalToken, LogIndex, LogPayload, LogView, LogViewEntry, LogicalTime, Millis, NodeId,
+    Operation, Outcome, PersistBatch, ReadContext, RequestKey, Role, RpcId, RpcRequest,
+    RpcResponse, Term, TimerGeneration, TimerKind, VoteResponse,
 };
 use replication::{AppendOutcome, Progress};
-use state::{ClientWaiter, Continuation, Pending, ReadRound, RpcKind, SentRpc, State};
+use state::{ClientWaiter, Continuation, Pending, ReadRound, ReadTarget, RpcKind, SentRpc, State};
 
 /// Contract cap on estimated serialized entry bytes per `AppendEntries`.
 const MAX_APPEND_BYTES: usize = 512 * 1024;
@@ -110,8 +110,15 @@ impl RaftCore {
             return Vec::new();
         }
         let result = self.handle(event).and_then(|mut effects| {
-            if self.state.role != Role::Leader {
-                for waiter in std::mem::take(&mut self.state.clients).into_values() {
+            if self.state.role == Role::Leader {
+                effects.extend(self.advance_membership()?);
+            } else {
+                self.abandon_membership(&mut effects)?;
+                let commit = self.state.commit_index;
+                self.state.clients.retain(|index, waiter| {
+                    if waiter.membership && *index <= commit {
+                        return true;
+                    }
                     effects.push(Effect::ReplyClient {
                         local_token: waiter.token,
                         response: ClientResponse::Error(ClientError {
@@ -121,7 +128,8 @@ impl RaftCore {
                             outcome: Outcome::Unknown,
                         }),
                     });
-                }
+                    false
+                });
             }
             if self.state.read_rounds.values().any(|round| {
                 self.state.role != Role::Leader
@@ -248,8 +256,8 @@ impl RaftCore {
                 local_token,
                 key,
                 request,
-                ..
-            } => self.client_received(local_token, &key, request),
+                deadline,
+            } => self.client_received(local_token, key, request, deadline),
             RaftEvent::ClientExpired { local_token } => self.expire_client(local_token),
             RaftEvent::SnapshotPrepared {
                 effect_id,
@@ -274,8 +282,9 @@ impl RaftCore {
     fn client_received(
         &mut self,
         local_token: LocalToken,
-        key: &RequestKey,
+        key: RequestKey,
         request: ClientRequest,
+        deadline: LogicalTime,
     ) -> Decisions {
         if self.state.role != Role::Leader {
             let hint = self.state.status().map_err(|e| e.to_string())?.leader_hint;
@@ -284,6 +293,12 @@ impl RaftCore {
                 response: ClientResponse::NotLeader(hint),
             }]);
         }
+        if let ClientRequest::ChangeMembership(change) = request {
+            return Ok(self
+                .receive_membership(local_token, key, change, deadline)
+                .into_iter()
+                .collect());
+        }
         if (matches!(
             &request,
             ClientRequest::RequestLog { .. } | ClientRequest::ClusterStatus
@@ -291,9 +306,11 @@ impl RaftCore {
             && self.state.leader_ready
             && self.state.log.term_at(self.state.commit_index) == Ok(self.state.hard.current_term)
         {
-            self.state
-                .pending_reads
-                .push_back((local_token, request, self.state.commit_index));
+            self.state.pending_reads.push_back((
+                local_token,
+                ReadTarget::Request(request),
+                self.state.commit_index,
+            ));
             return self.start_next_read();
         }
         let command = match request {
@@ -312,30 +329,13 @@ impl RaftCore {
                 }]);
             }
         };
-        let payload = raft_types::LogPayload::Client {
+        let payload = LogPayload::Client {
             key: key.clone(),
             command,
         };
-        let snapshot_conflict = self
-            .state
-            .snapshot_requests
-            .get(key)
-            .is_some_and(|existing| existing != &payload);
-        let log_conflict = self
-            .state
-            .log
-            .entries()
-            .iter()
-            .any(|entry| match &entry.payload {
-                raft_types::LogPayload::Client {
-                    key: existing_key, ..
-                }
-                | raft_types::LogPayload::ConfigChange {
-                    key: existing_key, ..
-                } => existing_key == key && entry.payload != payload,
-                raft_types::LogPayload::Noop => false,
-            });
-        if snapshot_conflict || log_conflict {
+        if self.queued_conflict(&key, None)
+            || self.request_conflicts(&key, |existing| existing == &payload)
+        {
             return Ok(vec![Effect::ReplyClient {
                 local_token,
                 response: ClientResponse::Error(ClientError {
@@ -346,6 +346,11 @@ impl RaftCore {
                 }),
             }]);
         }
+        self.propose(local_token, payload)
+    }
+
+    fn propose(&mut self, local_token: LocalToken, payload: LogPayload) -> Decisions {
+        let membership = matches!(&payload, LogPayload::ConfigChange { .. });
         let entry = raft_types::LogEntry {
             index: self.next_log_index()?,
             term: self.state.hard.current_term,
@@ -360,16 +365,18 @@ impl RaftCore {
             ClientWaiter {
                 token: local_token,
                 term: entry.term,
+                membership,
             },
         );
         let mut effects = vec![self.persist(Continuation::None, None, vec![entry])?];
-        for peer in self.peers() {
+        for peer in self.replica_peers()? {
             effects.extend(self.replicate(&peer, false)?);
         }
         Ok(effects)
     }
 
     fn expire_client(&mut self, local_token: LocalToken) -> Decisions {
+        self.expire_membership(local_token);
         self.state
             .clients
             .retain(|_, waiter| waiter.token != local_token);
@@ -391,7 +398,7 @@ impl RaftCore {
     fn start_next_read(&mut self) -> Decisions {
         let mut effects = Vec::new();
         while self.state.read_rounds.is_empty() {
-            let Some((token, request, read_index)) = self.state.pending_reads.pop_front() else {
+            let Some((token, target, read_index)) = self.state.pending_reads.pop_front() else {
                 break;
             };
             let configuration = self.state.log.effective_configuration().clone();
@@ -400,18 +407,14 @@ impl RaftCore {
             if membership::has_quorum(&configuration, &votes)
                 && read_index <= self.state.last_applied
             {
-                effects.push(Effect::ServeRead {
-                    local_token: token,
-                    read_index,
-                    request,
-                });
+                effects.push(read_response(token, read_index, target));
                 continue;
             }
             self.state.read_rounds.insert(
                 context,
                 ReadRound {
                     token,
-                    request,
+                    target,
                     read_index,
                     term: self.state.hard.current_term,
                     configuration: configuration.clone(),
@@ -484,11 +487,7 @@ impl RaftCore {
             .read_rounds
             .remove(&context)
             .ok_or("missing ready read round")?;
-        let mut effects = vec![Effect::ServeRead {
-            local_token: round.token,
-            read_index: round.read_index,
-            request: round.request,
-        }];
+        let mut effects = vec![read_response(round.token, round.read_index, round.target)];
         effects.extend(self.start_next_read()?);
         Ok(effects)
     }
@@ -524,6 +523,9 @@ impl RaftCore {
                 ApplyResult::Client(result) if ours => {
                     ClientResponse::Success(ClientSuccess::Execution(result))
                 }
+                ApplyResult::Configuration(config) if ours && waiter.membership => {
+                    ClientResponse::Success(ClientSuccess::Configuration(config))
+                }
                 // Another leader's entry won this index; the proposal may sit elsewhere.
                 _ => ClientResponse::Error(ClientError {
                     code: ErrorCode::Unavailable,
@@ -558,6 +560,7 @@ impl RaftCore {
         if index <= self.state.commit_index {
             return Ok(vec![]);
         }
+        let prior = self.state.commit_index;
         self.state.commit_index = index;
         let entries: Vec<_> = self
             .state
@@ -573,7 +576,9 @@ impl RaftCore {
         };
         self.state.apply_requested = last.index;
         self.state.apply_batches.push_back(last.index);
-        Ok(vec![Effect::ApplyCommitted { entries }])
+        let mut effects = vec![Effect::ApplyCommitted { entries }];
+        self.membership_committed(prior, &mut effects)?;
+        Ok(effects)
     }
 
     fn leader_commit(&mut self) -> Decisions {
@@ -581,7 +586,7 @@ impl RaftCore {
             .state
             .progress
             .iter()
-            .map(|(id, p)| (id.clone(), p.match_index))
+            .map(|(id, p)| (id.clone(), p.match_index.min(self.state.durable_end)))
             .collect();
         // The leader counts only its durable replica.
         matches.insert(self.config.node_id.clone(), self.state.durable_end);
@@ -598,6 +603,9 @@ impl RaftCore {
     /// `force` sends even with replies outstanding (heartbeats); otherwise only
     /// an idle peer with entries to receive gets a new request.
     fn replicate(&mut self, peer: &NodeId, force: bool) -> Decisions {
+        if self.state.role != Role::Leader || self.peer_address(peer).is_none() {
+            return Ok(vec![]);
+        }
         let last = self.state.log.last_index();
         let progress = self
             .state
@@ -939,7 +947,7 @@ impl RaftCore {
 
     fn heartbeat(&mut self) -> Decisions {
         let mut effects = vec![];
-        for peer in self.peers() {
+        for peer in self.replica_peers()? {
             effects.extend(self.replicate(&peer, true)?);
         }
         self.state
@@ -992,46 +1000,7 @@ impl RaftCore {
         message: RpcRequest,
     ) -> Decisions {
         match message {
-            RpcRequest::Vote(req) => {
-                let mut changed = self.observe_term(req.term)?;
-                let voter = |id: &raft_types::NodeId| {
-                    self.state
-                        .log
-                        .effective_configuration()
-                        .voters
-                        .contains_key(id)
-                };
-                let grant = req.term == self.state.hard.current_term
-                    && req.last_log_term <= req.term
-                    && (req.last_log_index.0 == 0) == (req.last_log_term.0 == 0)
-                    && from == &req.candidate_id
-                    && voter(&req.candidate_id)
-                    && voter(&self.config.node_id)
-                    && (req.last_log_term, req.last_log_index)
-                        >= (self.state.log.last_term(), self.state.log.last_index())
-                    && self
-                        .state
-                        .hard
-                        .voted_for
-                        .as_ref()
-                        .is_none_or(|id| id == &req.candidate_id);
-                let mut effects = vec![];
-                if grant {
-                    changed |= self.state.hard.voted_for.is_none();
-                    self.state.hard.voted_for = Some(req.candidate_id);
-                    effects.push(self.reset_timer()?);
-                }
-                effects.extend(self.reply(
-                    rpc_id,
-                    RpcResponse::Vote(VoteResponse {
-                        term: self.state.hard.current_term,
-                        vote_granted: grant,
-                    }),
-                    changed,
-                    self.state.commit_index,
-                )?);
-                Ok(effects)
-            }
+            RpcRequest::Vote(request) => self.vote_received(rpc_id, from, request),
             RpcRequest::Append(req) => {
                 let changed = self.observe_term(req.term)?;
                 let mut effects = vec![];
@@ -1089,6 +1058,59 @@ impl RaftCore {
                 Ok(effects)
             }
         }
+    }
+
+    fn vote_received(
+        &mut self,
+        rpc_id: RpcId,
+        from: &NodeId,
+        req: raft_types::VoteRequest,
+    ) -> Decisions {
+        // A stale removed server must not disrupt voters that know the new membership.
+        let config = self.state.log.effective_configuration();
+        if config.index.0 != 0 && !config.voters.contains_key(&req.candidate_id) {
+            return self.reply(
+                rpc_id,
+                RpcResponse::Vote(VoteResponse {
+                    term: self.state.hard.current_term,
+                    vote_granted: false,
+                }),
+                false,
+                self.state.commit_index,
+            );
+        }
+        let mut changed = self.observe_term(req.term)?;
+        let voters = &self.state.log.effective_configuration().voters;
+        let grant = req.term == self.state.hard.current_term
+            && req.last_log_term <= req.term
+            && (req.last_log_index.0 == 0) == (req.last_log_term.0 == 0)
+            && from == &req.candidate_id
+            && voters.contains_key(&req.candidate_id)
+            && voters.contains_key(&self.config.node_id)
+            && (req.last_log_term, req.last_log_index)
+                >= (self.state.log.last_term(), self.state.log.last_index())
+            && self
+                .state
+                .hard
+                .voted_for
+                .as_ref()
+                .is_none_or(|id| id == &req.candidate_id);
+        let mut effects = vec![];
+        if grant {
+            changed |= self.state.hard.voted_for.is_none();
+            self.state.hard.voted_for = Some(req.candidate_id);
+            effects.push(self.reset_timer()?);
+        }
+        effects.extend(self.reply(
+            rpc_id,
+            RpcResponse::Vote(VoteResponse {
+                term: self.state.hard.current_term,
+                vote_granted: grant,
+            }),
+            changed,
+            self.state.commit_index,
+        )?);
+        Ok(effects)
     }
 
     /// `AppendEntries` from the current leader of the current term.
@@ -1223,6 +1245,20 @@ impl RaftCore {
     }
 }
 
+fn read_response(token: LocalToken, read_index: LogIndex, target: ReadTarget) -> Effect {
+    match target {
+        ReadTarget::Request(request) => Effect::ServeRead {
+            local_token: token,
+            read_index,
+            request,
+        },
+        ReadTarget::Configuration(config) => Effect::ReplyClient {
+            local_token: token,
+            response: ClientResponse::Success(ClientSuccess::Configuration(config)),
+        },
+    }
+}
+
 /// Standalone reads go through read authority, not the log.
 fn is_read(command: &ClientCommand) -> bool {
     matches!(
@@ -1274,6 +1310,8 @@ mod overflow_tests {
                     deadline: LogicalTime(10),
                 },
                 snapshot_trigger_entries: u64::MAX,
+                max_pending_membership: 64,
+                max_membership_bytes: 262_144,
             },
         )?)
     }
@@ -1416,6 +1454,8 @@ mod read_authority_tests {
                     deadline: LogicalTime(10),
                 },
                 snapshot_trigger_entries: u64::MAX,
+                max_pending_membership: 64,
+                max_membership_bytes: 262_144,
             },
         )
         .map_err(|error| error.to_string())?;

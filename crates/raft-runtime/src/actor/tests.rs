@@ -378,6 +378,8 @@ async fn real_core_election_reset_selects_and_arms_a_fresh_timeout() -> TestResu
                 deadline: LogicalTime(0),
             },
             snapshot_trigger_entries: u64::MAX,
+            max_pending_membership: config.limits.max_pending_membership,
+            max_membership_bytes: config.limits.membership_bytes(),
         },
     )?;
     let mut actor = Actor::new(config, core, KvStateMachine::default(), storage, epoch);

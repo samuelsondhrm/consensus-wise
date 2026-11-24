@@ -15,6 +15,8 @@ fn core() -> Result<RaftCore, Box<dyn std::error::Error>> {
                 deadline: LogicalTime(10),
             },
             snapshot_trigger_entries: u64::MAX,
+            max_pending_membership: 64,
+            max_membership_bytes: 262_144,
         },
     )?)
 }
@@ -42,6 +44,8 @@ fn core_with_snapshot(index: u64) -> Result<RaftCore, Box<dyn std::error::Error>
                 deadline: LogicalTime(10),
             },
             snapshot_trigger_entries: u64::MAX,
+            max_pending_membership: 64,
+            max_membership_bytes: 262_144,
         },
     )?)
 }

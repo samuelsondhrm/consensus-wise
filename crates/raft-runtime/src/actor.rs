@@ -168,6 +168,8 @@ pub(crate) async fn serve_node_with_log_format(
             deadline: LogicalTime(election_delay.0),
         },
         snapshot_trigger_entries: config.limits.snapshot_trigger_entries,
+        max_pending_membership: config.limits.max_pending_membership,
+        max_membership_bytes: config.limits.membership_bytes(),
     };
     let core = RaftCore::new(recovered, core_config)?;
     let mut actor = Actor::new(config, core, kv, storage, epoch);
@@ -189,19 +191,7 @@ impl EventCore for RaftCore {
     }
 
     fn address(&self, peer: &NodeId) -> Result<Option<String>, ActorError> {
-        let status = self.status()?;
-        Ok(status
-            .effective_configuration
-            .voters
-            .get(peer)
-            .cloned()
-            .or_else(|| {
-                status
-                    .staged_learners
-                    .into_iter()
-                    .find(|member| &member.node_id == peer)
-                    .map(|member| member.address)
-            }))
+        Ok(self.peer_address(peer).map(str::to_owned))
     }
 
     fn status(&self) -> Result<CoreStatus, LogError> {

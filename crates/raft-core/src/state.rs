@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::{
     election::ElectionTimer,
     log::{Log, LogError},
+    membership::{Learner, MembershipRequest},
     replication::Progress,
 };
 
@@ -17,6 +18,8 @@ pub struct CoreConfig {
     pub election_timer: ElectionTimer,
     /// Applied entries past the snapshot boundary that trigger `CreateSnapshot`.
     pub snapshot_trigger_entries: u64,
+    pub max_pending_membership: usize,
+    pub max_membership_bytes: usize,
 }
 
 #[derive(Debug)]
@@ -45,11 +48,13 @@ pub(crate) struct State {
     pub apply_requested: LogIndex,
     /// Proposals awaiting apply, keyed by log index; index + term identify the entry.
     pub clients: BTreeMap<LogIndex, ClientWaiter>,
+    pub membership_queue: VecDeque<MembershipRequest>,
+    pub learner: Option<Learner>,
     /// Request identities retained by the recovered snapshot state machine.
     pub snapshot_requests: BTreeMap<RequestKey, LogPayload>,
     pub snapshot_meta: Option<SnapshotMeta>,
     pub read_rounds: BTreeMap<ReadContext, ReadRound>,
-    pub pending_reads: VecDeque<(LocalToken, ClientRequest, LogIndex)>,
+    pub pending_reads: VecDeque<(LocalToken, ReadTarget, LogIndex)>,
     /// End indexes of committed batches awaiting ordered apply acknowledgements.
     pub apply_batches: VecDeque<LogIndex>,
     /// The one create or install awaiting its storage completion.
@@ -96,12 +101,18 @@ pub(crate) struct Transfer {
 pub(crate) struct ClientWaiter {
     pub token: LocalToken,
     pub term: Term,
+    pub membership: bool,
 }
 
 #[derive(Debug)]
+pub(crate) enum ReadTarget {
+    Request(ClientRequest),
+    Configuration(Configuration),
+}
+#[derive(Debug)]
 pub(crate) struct ReadRound {
     pub token: LocalToken,
-    pub request: ClientRequest,
+    pub target: ReadTarget,
     pub read_index: LogIndex,
     pub term: Term,
     pub configuration: Configuration,
@@ -185,6 +196,8 @@ impl State {
             progress: BTreeMap::new(),
             apply_requested: boundary,
             clients: BTreeMap::new(),
+            membership_queue: VecDeque::new(),
+            learner: None,
             snapshot_requests,
             snapshot_meta,
             read_rounds: BTreeMap::new(),
@@ -207,14 +220,24 @@ impl State {
                 leader_address: self
                     .leader
                     .as_ref()
-                    .and_then(|id| self.log.effective_configuration().voters.get(id))
+                    .and_then(|id| {
+                        self.log
+                            .effective_configuration()
+                            .voters
+                            .get(id)
+                            .or_else(|| committed_configuration.voters.get(id))
+                    })
                     .cloned(),
             },
             effective_configuration: self.log.effective_configuration().clone(),
             committed_configuration,
             commit_index: self.commit_index,
             last_applied: self.last_applied,
-            staged_learners: Vec::new(),
+            staged_learners: self
+                .learner
+                .iter()
+                .map(|learner| learner.member.clone())
+                .collect(),
         })
     }
 }

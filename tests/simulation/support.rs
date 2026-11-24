@@ -51,6 +51,8 @@ pub fn core_with(
                 deadline: LogicalTime(900),
             },
             snapshot_trigger_entries,
+            max_pending_membership: 64,
+            max_membership_bytes: 262_144,
         },
     )?)
 }
