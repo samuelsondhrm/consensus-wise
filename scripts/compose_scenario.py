@@ -90,7 +90,7 @@ class Compose:
         return len(payload).to_bytes(4, "big") + payload
 
     def cli(self, args, seeds=NODES, *, timeout=6, request_timeout=1200, volume=None):
-        addresses = [word for node in seeds for word in ("--node", VOTERS[node])]
+        addresses = [word for node in seeds for word in ("--node", f"{node}:7000")]
         mount = ("-v", volume) if volume else ()
         return self.run(
             "run", "--rm", "-T", *mount, "client", *addresses,
