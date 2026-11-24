@@ -286,45 +286,7 @@ fn nonblank(field: &str, value: &str) -> Result<(), ConfigError> {
 }
 
 fn peer_address(field: &str, address: &str) -> Result<String, ConfigError> {
-    if let Ok(socket) = address.parse::<SocketAddr>() {
-        if socket.port() == 0 || socket.ip().is_unspecified() {
-            return Err(invalid(field, "expected a concrete host and nonzero port"));
-        }
-        return Ok(socket.to_string());
-    }
-    let (host, port) = address
-        .rsplit_once(':')
-        .ok_or_else(|| invalid(field, "expected host:port or [IPv6]:port"))?;
-    if port.is_empty() || !port.bytes().all(|byte| byte.is_ascii_digit()) {
-        return Err(invalid(field, "expected a decimal port"));
-    }
-    let port: u16 = port
-        .parse()
-        .ok()
-        .filter(|port| *port != 0)
-        .ok_or_else(|| invalid(field, "expected a nonzero u16 port"))?;
-    let host = host.strip_suffix('.').unwrap_or(host);
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        if ip.is_unspecified() {
-            return Err(invalid(field, "expected a concrete host and nonzero port"));
-        }
-        return Ok(format!("{ip}:{port}"));
-    }
-    if host.is_empty()
-        || host.len() > 253
-        || !host.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        })
-    {
-        return Err(invalid(field, "expected an IP address or ASCII hostname"));
-    }
-    Ok(format!("{}:{port}", host.to_ascii_lowercase()))
+    raft_types::canonical_peer_address(address).map_err(|reason| invalid(field, reason))
 }
 
 fn deserialize_configuration<'de, D: Deserializer<'de>>(
