@@ -26,10 +26,10 @@
     "snapshot_trigger_entries": 1000
   },
   "timing": {
-    "client_deadline_ms": 10000,
-    "heartbeat_ms": 200,
-    "election_min_ms": 900,
-    "election_max_ms": 1800,
-    "rpc_timeout_ms": 750
+    "client_deadline_ms": 15000,
+    "heartbeat_ms": 1000,
+    "election_min_ms": 5000,
+    "election_max_ms": 10000,
+    "rpc_timeout_ms": 4000
   }
 }

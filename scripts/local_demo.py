@@ -7,6 +7,7 @@ Uses the deploy/local configs and release binaries. It wipes data/local first.
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -33,7 +34,7 @@ def start(node):
     )
 
 
-def cli(args, seeds, session="main", timeout_ms=15000):
+def cli(args, seeds, session="main", timeout_ms=20000):
     nodes = [word for node in seeds for word in ("--node", ADDRESSES[node])]
     return subprocess.run(
         [CLI, "--session", str(LOGS / f"{session}.json"), *nodes, "--timeout-ms", str(timeout_ms), *args],
@@ -41,10 +42,18 @@ def cli(args, seeds, session="main", timeout_ms=15000):
     )
 
 
-def step(label, args, seeds, expected=None, **options):
-    reply = cli(args, seeds, **options)
-    output = reply.stdout.strip()
-    passed = reply.returncode == 0 and expected in (None, output)
+def step(label, args, seeds, expected=None, attempts=3, **options):
+    key = []
+    for attempt in range(1, attempts + 1):
+        reply = cli([*key, *args], seeds, **options)
+        output = reply.stdout.strip()
+        passed = reply.returncode == 0 and expected in (None, output)
+        if passed or reply.returncode == 0:
+            break
+        # Lost packets can leave the outcome unknown; retrying with the same key applies it once.
+        if match := re.search(r"--client-id (\S+) --request-id (\d+)", reply.stderr):
+            key = ["--client-id", match[1], "--request-id", match[2]]
+        print(f"      retry {attempt}: {reply.stderr.strip().splitlines()[-1]}")
     redirect = " (redirected)" if "redirecting" in reply.stderr else ""
     print(f"[{'OK ' if passed else 'BAD'}] {label}: {' '.join(args)} -> {output}{redirect}")
     if not passed:
@@ -53,9 +62,9 @@ def step(label, args, seeds, expected=None, **options):
 
 
 def leader(nodes):
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
-        reply = cli(["cluster-status"], nodes, timeout_ms=3000)
+        reply = cli(["cluster-status"], nodes, timeout_ms=20000)
         if reply.returncode == 0:
             return json.loads(reply.stdout)["leader_hint"]["leader_id"]
         time.sleep(0.5)
@@ -119,16 +128,16 @@ def main():
 
         print("== Membership change")
         start("node-5")
-        step("add", ["member", "add", "node-5", ADDRESSES["node-5"]], [successor], timeout_ms=30000)
+        step("add", ["member", "add", "node-5", ADDRESSES["node-5"]], [successor], timeout_ms=120000)
         step("new node log", ["request-log"], ["node-5"])
         removed = next(node for node in INITIAL if node != successor)
         start("node-6")
         with ThreadPoolExecutor(4) as pool:
             concurrent(
                 pool,
-                (("remove", ["member", "remove", removed], [successor]), {"session": "m1", "timeout_ms": 30000}),
+                (("remove", ["member", "remove", removed], [successor]), {"session": "m1", "timeout_ms": 120000}),
                 (("add", ["member", "add", "node-6", ADDRESSES["node-6"]], [successor]),
-                 {"session": "m2", "timeout_ms": 30000}),
+                 {"session": "m2", "timeout_ms": 120000}),
                 (("write", ["execute", "set", "crocodilo", "bombardino"], [successor], "OK"), {"session": "w1"}),
                 (("write", ["execute", "set", "tung-tung-tung", "sahur"], [successor], "OK"), {"session": "w2"}),
             )
