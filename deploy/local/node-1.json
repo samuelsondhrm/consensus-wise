@@ -27,7 +27,7 @@
   },
   "timing": {
     "client_deadline_ms": 15000,
-    "heartbeat_ms": 1000,
+    "heartbeat_ms": 200,
     "election_min_ms": 5000,
     "election_max_ms": 10000,
     "rpc_timeout_ms": 4000

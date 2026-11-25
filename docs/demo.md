@@ -78,8 +78,8 @@ start clumsy as Administrator with the course settings: filter
 `outbound and loopback`, lag 100 ms, drop 5%, duplicate count 2 at 2%,
 out of order 8%, all inbound and outbound. Show the delay with
 `ping 127.0.0.1` before starting the servers.
-The `deploy/local` configs use longer timing (1 s heartbeat, 5-10 s election,
-4 s RPC timeout) because every RPC opens a new TCP connection and the impaired
+The `deploy/local` configs use longer timing (5-10 s election, 4 s RPC
+timeout; the core sends heartbeats every 200 ms regardless of `heartbeat_ms`) because every RPC opens a new TCP connection and the impaired
 loopback adds about 250-700 ms per round trip. A request may still report an
 unknown outcome; rerun it with the printed `--client-id` and `--request-id`.
 
