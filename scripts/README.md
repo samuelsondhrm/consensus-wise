@@ -29,6 +29,11 @@ commits two writes during staging, and compares the leader's request log with
 the joiner's redirected query. It removes the active leader and retries with
 the same request key on the successor.
 
+The snapshot script (`python3 scripts/compose_snapshot.py`) lowers
+`snapshot_trigger_entries` through a temporary override, stops a follower while
+the leader compacts, then checks that the follower installs the snapshot,
+keeps the retry result and counts toward the quorum after the leader is killed.
+
 Run the network scenario with the separate fault-tool image.
 
 ```sh
@@ -45,11 +50,11 @@ The test checks all TCP paths, verifies read and write behavior under 2+2 and
 
 For impairment rehearsal, use the same fault-tool image and provide a JSON
 profile with a `source` string and `arguments` array. The array contains the
-individual tokens that follow `netem` in the verified course command.
-The official arguments still need to be transcribed from the PDF or Q&A.
+individual tokens that follow `netem` in the course command;
+`deploy/netem-course.json` holds the profile from the course PDF.
 
 ```sh
-python3 scripts/compose_netem.py --project consensus-wise on --profile-file /path/to/profile.json
+python3 scripts/compose_netem.py --project consensus-wise on --profile-file deploy/netem-course.json
 python3 scripts/compose_netem.py --project consensus-wise off
 ```
 
