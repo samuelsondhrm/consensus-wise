@@ -28,10 +28,11 @@ def wait_for(description, probe):
 
 
 class Compose:
-    def __init__(self, scenario, *, project=None):
+    def __init__(self, scenario, *, project=None, overrides=()):
         self.project = project or f"consensus-{scenario}-{uuid4().hex[:12]}"
         self.command = [
             "docker", "compose", "-p", self.project, "-f", str(ROOT / "deploy/compose.yaml"),
+            *(word for path in overrides for word in ("-f", str(path))),
         ]
 
     def run(self, *args, timeout=30, check=True, payload=None):
@@ -149,11 +150,11 @@ class Compose:
 
 
 @contextmanager
-def cluster(scenario, *, extra_profiles=()):
+def cluster(scenario, *, extra_profiles=(), overrides=()):
     def interrupted(_signal, _frame):
         raise KeyboardInterrupt
 
-    compose = Compose(scenario)
+    compose = Compose(scenario, overrides=overrides)
     previous = signal.signal(signal.SIGTERM, interrupted)
     print(f"Compose test project and client ID: {compose.project}", flush=True)
     try:
