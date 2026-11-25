@@ -1,0 +1,35 @@
+{
+  "cluster_id": "if3130-local",
+  "node_id": "node-2",
+  "listen_address": "127.0.0.1:7002",
+  "advertise_address": "127.0.0.1:7002",
+  "data_dir": "data/local/node-2",
+  "mode": "bootstrap",
+  "initial_configuration": {
+    "index": 0,
+    "voters": {
+      "node-1": "127.0.0.1:7001",
+      "node-2": "127.0.0.1:7002",
+      "node-3": "127.0.0.1:7003",
+      "node-4": "127.0.0.1:7004"
+    }
+  },
+  "limits": {
+    "max_frame_bytes": 1048576,
+    "max_command_bytes": 262144,
+    "max_transaction_operations": 256,
+    "snapshot_chunk_bytes": 131072,
+    "max_append_batch_bytes": 524288,
+    "actor_channel_capacity": 1024,
+    "max_pending_membership": 64,
+    "redirect_attempts": 5,
+    "snapshot_trigger_entries": 1000
+  },
+  "timing": {
+    "client_deadline_ms": 15000,
+    "heartbeat_ms": 200,
+    "election_min_ms": 5000,
+    "election_max_ms": 10000,
+    "rpc_timeout_ms": 4000
+  }
+}

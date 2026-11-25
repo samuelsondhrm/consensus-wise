@@ -1,0 +1,17 @@
+{
+  "source": "IF3130 Tugas Besar 2026 PDF, VI. Tata Cara Demo, Setup step 3",
+  "arguments": [
+    "delay",
+    "100ms",
+    "50ms",
+    "reorder",
+    "8%",
+    "corrupt",
+    "5%",
+    "duplicate",
+    "2%",
+    "5%",
+    "loss",
+    "5%"
+  ]
+}

@@ -37,9 +37,10 @@ retry. Use separate `--session` paths for the two concurrent clients.
 
 ## Finish the course sequence as the dependencies land
 
-1. Start four servers and an independent client. Apply the exact impairment
-   profile from the original PDF or Q&A and capture the qdisc plus latency
-   measurements. The profile still needs confirmation.
+1. Start four servers and an independent client. Apply the course impairment
+   profile (`deploy/netem-course.json`) and capture the qdisc plus latency
+   measurements. Docker Desktop on WSL2 lacks netem; on Windows, run the
+   `deploy/local` configs natively on localhost with the course clumsy settings.
 2. Show the heartbeat and leader. Run ping
    and the leader set/append/get sequence. Start reads from followers so the
    CLI demonstrates redirects. Use [course fixtures](../tests/fixtures/README.md)
@@ -68,3 +69,36 @@ docker compose -f deploy/compose.yaml --profile dashboards down
 
 Use a new Compose project name for an independent rehearsal. Delete volumes
 only for an explicit reset of that rehearsal project.
+
+## Run the demonstration natively on Windows
+
+Docker Desktop's WSL2 kernel has no netem, so the course allows localhost
+with clumsy instead. Build once with `cargo build --release --locked`, then
+start clumsy as Administrator with the course settings: filter
+`outbound and loopback`, lag 100 ms, drop 5%, duplicate count 2 at 2%,
+out of order 8%, all inbound and outbound. Show the delay with
+`ping 127.0.0.1` before starting the servers.
+The `deploy/local` configs use longer timing (5-10 s election, 4 s RPC
+timeout; the core sends heartbeats every 200 ms regardless of `heartbeat_ms`) because every RPC opens a new TCP connection and the impaired
+loopback adds about 250-700 ms per round trip. A request may still report an
+unknown outcome; rerun it with the printed `--client-id` and `--request-id`.
+
+Open one PowerShell terminal per server in the repository root:
+
+```powershell
+$env:RAFT_LOG_FORMAT = "human"
+.\target\release\raft-server.exe --config deploy/local/node-1.json
+```
+
+Use `node-2` through `node-4` in the other terminals; `node-5` and `node-6`
+start in join mode for the membership steps. Run the client from a separate
+terminal and stop a server with Ctrl+C in its own terminal:
+
+```powershell
+.\target\release\raft-cli.exe --node 127.0.0.1:7001 --node 127.0.0.1:7002 execute ping
+.\target\release\raft-cli.exe --node 127.0.0.1:7001 member add node-5 127.0.0.1:7005
+```
+
+`python scripts/local_demo.py` runs the whole course sequence unattended on
+the same configs and reports each step. It wipes `data/local`; for a clean
+manual run, delete that directory first.
