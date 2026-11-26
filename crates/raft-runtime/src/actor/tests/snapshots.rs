@@ -77,6 +77,7 @@ async fn snapshot_tcp_limits_raw_bytes_and_returns_the_peer_resume_offset() -> T
         message: RpcRequest::Snapshot(Box::new(request)),
         term: Term(3),
         generation: TimerGeneration(2),
+        enqueued_at: Instant::now(),
         deadline: Instant::now() + WAIT,
         address: Some(address.to_string()),
     };

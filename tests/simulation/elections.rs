@@ -1,9 +1,10 @@
 use kv_state_machine::{KvStateMachine, StateMachine};
 use raft_storage::{MemoryStorage, SnapshotChunk, Storage, snapshot_meta};
 use raft_types::{
-    AppliedEntry, ClientResponse, Effect, EffectId, LocalToken, LogEntry, LogPayload, LogicalTime,
-    Millis, NodeId, PersistBatch, RaftEvent, Role, RpcId, RpcRequest, RpcResponse, Term,
-    TimerGeneration, TimerKind, TransportError, VoteResponse,
+    AppliedEntry, ClientCommand, ClientRequest, ClientResponse, ClientResult, ClientSuccess,
+    Effect, EffectId, LocalToken, LogEntry, LogPayload, LogicalTime, Millis, NodeId, PersistBatch,
+    RaftEvent, Role, RpcId, RpcRequest, RpcResponse, Term, TimerGeneration, TimerKind,
+    TransportError, VoteResponse,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -304,6 +305,11 @@ impl ElectionCluster {
                     local_token,
                     response,
                 } => self.replies.push((owner.clone(), local_token, response)),
+                Effect::ServeRead {
+                    local_token,
+                    request,
+                    ..
+                } => self.serve_read(&owner, local_token, request)?,
                 Effect::EmitEvent { .. } => {}
                 Effect::StopNode { reason } => {
                     return Err(format!("node {owner:?} stopped: {reason}").into());
@@ -311,9 +317,30 @@ impl ElectionCluster {
                 effect @ (Effect::CreateSnapshot { .. }
                 | Effect::InstallSnapshot { .. }
                 | Effect::ReadSnapshotChunk { .. }) => self.snapshot_effect(&owner, effect, now)?,
-                other => return Err(format!("unexpected election effect: {other:?}").into()),
             }
         }
+        Ok(())
+    }
+
+    fn serve_read(
+        &mut self,
+        owner: &NodeId,
+        local_token: LocalToken,
+        request: ClientRequest,
+    ) -> TestResult {
+        let ClientRequest::Execute(ClientCommand::Single(operation)) = request else {
+            return Err("unexpected non-query ServeRead".into());
+        };
+        let result = self
+            .kv
+            .get(owner)
+            .ok_or("state machine missing")?
+            .query(&operation)?;
+        self.replies.push((
+            owner.clone(),
+            local_token,
+            ClientResponse::Success(ClientSuccess::Execution(ClientResult::Single(result))),
+        ));
         Ok(())
     }
 

@@ -63,6 +63,37 @@ latency before and after applying the profile. It refuses to replace an
 existing configured root qdisc and removes only the qdisc it installed.
 Keep all four nodes running while you apply or remove the profile.
 
+The named-node form is for the PIC4 rehearsal override, whose gated services
+include node-1 through node-6. `--rehearsal` adds that Compose file and enables
+the `joiners` profile; it requires `REHEARSAL_GATE_DIR` to point to an existing
+absolute, per-run directory. Each container mounts that directory read-only;
+the host runner owns marker creation/removal. `show` prints qdisc counters
+without changing them.
+For one selected node, supply a peer so the helper can resolve the right
+network interface. Release that node's `$REHEARSAL_GATE_DIR/node-N.ready`
+marker only after `on` succeeds and the reported `tc` output is captured.
+
+```sh
+PROJECT=pic4-local
+mkdir -p /tmp/opencode
+export REHEARSAL_GATE_DIR="$(mktemp -d "/tmp/opencode/$PROJECT-gates.XXXXXX")"
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal show --nodes node-1 --peer node-2
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal on --nodes node-5 --peer node-1 \
+  --profile-file deploy/netem-course.json
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal off --nodes node-5 --peer node-1
+```
+
+Remove a ready marker before stopping/restarting its node; after `start`, install
+and verify the qdisc before touching the marker again. The command prints
+targeted qdisc stats before verification/automatic rollback; tee from command
+start. For `off`, select only still-running nodes with installed qdiscs. A
+stopped/removed peer is optional for cleanup; the helper falls back to the
+selected node's default-route interface. Capture full logs and fault evidence
+before cleanup, then remove the per-run directory once the project is down.
+See [the PIC4 runbook](../docs/demo.md) for the
+complete sequence, order, expected results, external runner invocation, and
+project-scoped `down --volumes` cleanup.
+
 ## GitLab runner
 
 The workspace job always runs `./scripts/check.sh`. Enable the image job

@@ -9,7 +9,8 @@ use raft_transport::{
 };
 use raft_types::{
     ClientCommand, ClientResponse, EffectId, LeaderHint, LogIndex, Operation, PersistBatch,
-    RequestKey, Role, RpcResponse, StorageReceipt, StructuredEvent, VoteRequest, VoteResponse,
+    ReadContext, RequestKey, Role, RpcResponse, StorageReceipt, StructuredEvent, VoteRequest,
+    VoteResponse,
 };
 use std::net::SocketAddr;
 use tokio::{task::JoinHandle, time::timeout};
@@ -304,6 +305,90 @@ async fn rearming_replaces_old_generation_and_keeps_other_timer() -> TestResult 
         kind: TimerKind::Election, generation: TimerGeneration(2), logical_time: LogicalTime(at),
     } if at >= 20));
     server.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn expired_waiter_is_processed_before_coincident_timer_and_replaces_it() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let deadline = Instant::now() + Duration::from_millis(30);
+    let (tx, mut events) = mpsc::unbounded_channel();
+    let actor = actor(config, storage, move |event| {
+        let _ = tx.send(event.clone());
+        match event {
+            RaftEvent::ClientExpired { .. } => vec![Effect::ArmTimer {
+                kind: TimerKind::Heartbeat,
+                generation: TimerGeneration(2),
+                delay: Millis(1_000),
+            }],
+            _ => Vec::new(),
+        }
+    });
+    let (reply, _receive) = oneshot::channel();
+    let mut actor = actor;
+    actor.waiters.insert(
+        1,
+        Waiter {
+            kind: ReplyKind::Client,
+            deadline,
+            reply,
+            read: None,
+        },
+    );
+    actor.heartbeat = Some(Timer {
+        kind: TimerKind::Heartbeat,
+        generation: TimerGeneration(1),
+        deadline,
+    });
+    let (requests, mut inbox) = mpsc::channel(1);
+    let cancelled = Arc::new(Notify::new());
+    let running = tokio::spawn(async move { actor.run(&mut inbox, &cancelled).await });
+
+    assert!(matches!(
+        next(&mut events).await?,
+        RaftEvent::ClientExpired {
+            local_token: LocalToken(1)
+        }
+    ));
+    assert!(
+        timeout(Duration::from_millis(30), events.recv())
+            .await
+            .is_err()
+    );
+    running.abort();
+    drop(requests);
+    Ok(())
+}
+
+#[tokio::test]
+async fn late_core_reply_does_not_succeed_before_client_expiry_is_processed() -> TestResult {
+    let config = config()?;
+    let (storage, _) = memory(&config).await?;
+    let mut actor = actor(config, storage, |_| Vec::new());
+    let (reply, mut receive) = oneshot::channel();
+    actor.waiters.insert(
+        1,
+        Waiter {
+            kind: ReplyKind::Client,
+            deadline: Instant::now(),
+            reply,
+            read: None,
+        },
+    );
+
+    actor.reply(
+        1,
+        ReplyKind::Client,
+        wire::client_response(ClientResponse::NotLeader(LeaderHint::default())),
+    )?;
+    assert!(receive.try_recv().is_err());
+    actor.expire_waiters()?;
+    assert!(matches!(
+        timeout(WAIT, receive).await??,
+        Response::Error { error } if error.code == ErrorCode::Timeout
+    ));
+    actor.finish(Ok(())).await?;
     Ok(())
 }
 
@@ -823,6 +908,56 @@ async fn outbound_rpc_preserves_term_generation_and_serializes_each_peer() -> Te
     } if actual == peer));
     server.abort();
     peer_server.abort();
+    Ok(())
+}
+
+#[test]
+fn rpc_started_fields_include_append_read_context_and_queue_wait() -> TestResult {
+    let enqueued_at = Instant::now();
+    let peer = NodeId::try_from("peer".to_owned())?;
+    let rpc = Outbound {
+        rpc_id: RpcId(17),
+        peer,
+        message: RpcRequest::Append(raft_types::AppendRequest {
+            term: Term(3),
+            leader_id: NodeId::try_from("leader".to_owned())?,
+            prev_log_index: LogIndex(0),
+            prev_log_term: Term(0),
+            entries: Vec::new(),
+            leader_commit: LogIndex(0),
+            read_context: Some(ReadContext(42)),
+        }),
+        term: Term(3),
+        generation: TimerGeneration(8),
+        enqueued_at,
+        deadline: enqueued_at + WAIT,
+        address: None,
+    };
+
+    assert_eq!(
+        rpc_started_fields(&rpc, enqueued_at + Duration::from_millis(7)),
+        json!({
+            "rpc_id": RpcId(17),
+            "peer_id": "peer",
+            "rpc_kind": "append_entries",
+            "sent_term": Term(3),
+            "timer_generation": TimerGeneration(8),
+            "read_context": 42,
+            "queue_wait_ms": 7,
+        })
+    );
+    let RpcRequest::Append(mut append) = rpc.message else {
+        return Err("expected append request".into());
+    };
+    append.read_context = None;
+    let heartbeat = Outbound {
+        message: RpcRequest::Append(append),
+        ..rpc
+    };
+    assert_eq!(
+        rpc_started_fields(&heartbeat, enqueued_at + Duration::from_millis(3)).get("read_context"),
+        Some(&Value::Null),
+    );
     Ok(())
 }
 

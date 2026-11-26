@@ -6,7 +6,10 @@ use raft_types::{
     StructuredEvent, canonical_peer_address,
 };
 
-use crate::{Decisions, RaftCore, state::ReadTarget};
+use crate::{
+    Decisions, RaftCore,
+    state::{ReadTarget, RpcKind},
+};
 
 #[derive(Debug)]
 pub(crate) struct MembershipRequest {
@@ -295,7 +298,9 @@ impl RaftCore {
         self.state.progress.remove(peer);
         self.state.transfers.remove(peer);
         self.state.chunk_reads.retain(|_, target| target != peer);
-        self.state.rpcs.retain(|_, rpc| &rpc.peer != peer);
+        self.state
+            .rpcs
+            .retain(|_, rpc| &rpc.peer != peer || matches!(rpc.kind, RpcKind::Read(_)));
     }
 
     fn cancel_learner(&mut self) {
