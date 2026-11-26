@@ -131,6 +131,275 @@ fn make_ready_leader(
     }))
 }
 
+fn four_voter_core() -> Result<RaftCore, Box<dyn std::error::Error>> {
+    let recovered = RecoveredState {
+        hard_state: HardState::default(),
+        snapshot: None,
+        log: vec![],
+        initial_configuration: Configuration {
+            index: LogIndex(0),
+            voters: ["n1", "n2", "n3", "n4"]
+                .iter()
+                .map(|id| Ok((node(id)?, format!("{id}:1"))))
+                .collect::<Result<_, raft_types::EmptyNodeId>>()?,
+        },
+    };
+    Ok(RaftCore::new(
+        recovered,
+        CoreConfig {
+            node_id: node("n1")?,
+            election_timer: ElectionTimer {
+                generation: TimerGeneration(1),
+                deadline: LogicalTime(10),
+            },
+            snapshot_trigger_entries: u64::MAX,
+            max_pending_membership: 64,
+            max_membership_bytes: 262_144,
+        },
+    )?)
+}
+
+fn make_four_voter_leader(core: &mut RaftCore) -> TestResult {
+    let campaign = core.step(RaftEvent::TimerFired {
+        kind: TimerKind::Election,
+        generation: TimerGeneration(1),
+        logical_time: LogicalTime(10),
+    });
+    let campaign = core.step(persisted(&campaign, 0)?);
+    let vote_rpc = |effects: &[Effect], id: &str| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Vote(_),
+                ..
+            } if peer.as_ref() == id => Some((*rpc_id, *generation)),
+            _ => None,
+        })
+    };
+    let (rpc2, generation) = vote_rpc(&campaign, "n2").ok_or("missing vote for n2")?;
+    let response = |rpc_id, peer: &str, granted| -> Result<RaftEvent, raft_types::EmptyNodeId> {
+        Ok(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node(peer)?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Vote(VoteResponse {
+                term: Term(1),
+                vote_granted: granted,
+            })),
+        })
+    };
+    let _ = core.step(response(rpc2, "n2", true)?);
+    let (rpc3, _) = vote_rpc(&campaign, "n3").ok_or("missing vote for n3")?;
+    let elected = core.step(response(rpc3, "n3", true)?);
+    let noop = core.step(persisted(&elected, 1)?);
+    let append_rpc = |effects: &[Effect], id: &str| {
+        effects.iter().find_map(|effect| match effect {
+            Effect::SendRpc {
+                rpc_id,
+                generation,
+                peer,
+                message: RpcRequest::Append(append),
+                ..
+            } if peer.as_ref() == id && append.read_context.is_none() => {
+                Some((*rpc_id, *generation))
+            }
+            _ => None,
+        })
+    };
+    for id in ["n2", "n3"] {
+        let (rpc_id, generation) = append_rpc(&noop, id).ok_or("missing noop replication")?;
+        let _ = core.step(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node(id)?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(1),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: None,
+            })),
+        });
+    }
+    Ok(())
+}
+
+fn read_probe(
+    effects: &[Effect],
+    peer_id: &str,
+) -> Option<(RpcId, TimerGeneration, raft_types::ReadContext)> {
+    effects.iter().find_map(|effect| match effect {
+        Effect::SendRpc {
+            rpc_id,
+            generation,
+            peer,
+            message: RpcRequest::Append(append),
+            ..
+        } if peer.as_ref() == peer_id => Some((*rpc_id, *generation, append.read_context?)),
+        _ => None,
+    })
+}
+
+fn read_with_timed_out_probe(
+    core: &mut RaftCore,
+) -> Result<(raft_types::ReadContext, RpcId), Box<dyn std::error::Error>> {
+    let request = core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(80),
+        key: RequestKey {
+            client_id: "reader".into(),
+            request_id: "80".into(),
+        },
+        request: ClientRequest::Execute(ClientCommand::Single(Operation::Get { key: "k".into() })),
+        deadline: LogicalTime(10_000),
+    });
+    let (rpc2, gen2, context) = read_probe(&request, "n2").ok_or("missing read probe n2")?;
+    let (rpc3, gen3, _) = read_probe(&request, "n3").ok_or("missing read probe n3")?;
+    assert!(read_probe(&request, "n4").is_some());
+    let ack = |rpc_id, generation, peer: &str| -> Result<RaftEvent, raft_types::EmptyNodeId> {
+        Ok(RaftEvent::RpcCompleted {
+            rpc_id,
+            peer: node(peer)?,
+            sent_term: Term(1),
+            generation,
+            result: Ok(RpcResponse::Append(AppendResponse {
+                term: Term(1),
+                success: true,
+                match_index: LogIndex(1),
+                conflict_index: None,
+                conflict_term: None,
+                read_context: Some(context),
+            })),
+        })
+    };
+    let acked = core.step(ack(rpc2, gen2, "n2")?);
+    assert!(
+        !acked
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let timeout = core.step(RaftEvent::RpcCompleted {
+        rpc_id: rpc3,
+        peer: node("n3")?,
+        sent_term: Term(1),
+        generation: gen3,
+        result: Err(raft_types::TransportError::Timeout),
+    });
+    assert!(
+        !timeout
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    Ok((context, rpc3))
+}
+
+#[test]
+fn read_probe_is_retried_after_timeout() -> TestResult {
+    let mut core = four_voter_core()?;
+    make_four_voter_leader(&mut core)?;
+    let (context, old_rpc) = read_with_timed_out_probe(&mut core)?;
+    let heartbeat = core.step(RaftEvent::TimerFired {
+        kind: TimerKind::Heartbeat,
+        generation: TimerGeneration(1),
+        logical_time: LogicalTime(210),
+    });
+    let retry = read_probe(&heartbeat, "n3").ok_or("missing retried read probe")?;
+    assert_eq!(retry.2, context);
+    assert_ne!(retry.0, old_rpc);
+    assert!(read_probe(&heartbeat, "n2").is_none());
+    assert!(read_probe(&heartbeat, "n4").is_none());
+    assert!(
+        !heartbeat
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let repeated_heartbeat = core.step(RaftEvent::TimerFired {
+        kind: TimerKind::Heartbeat,
+        generation: TimerGeneration(2),
+        logical_time: LogicalTime(410),
+    });
+    assert!(read_probe(&repeated_heartbeat, "n3").is_none());
+    let completed = core.step(RaftEvent::RpcCompleted {
+        rpc_id: retry.0,
+        peer: node("n3")?,
+        sent_term: Term(1),
+        generation: retry.1,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(1),
+            success: false,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert!(
+        !completed
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    let applied = core.step(RaftEvent::Applied {
+        through_index: LogIndex(1),
+        results: applied_through(1),
+    });
+    assert!(applied.iter().any(|effect| matches!(
+        effect,
+        Effect::ServeRead {
+            local_token: LocalToken(80),
+            read_index: LogIndex(1),
+            ..
+        }
+    )));
+    Ok(())
+}
+
+#[test]
+fn expired_read_probe_still_observes_a_higher_term() -> TestResult {
+    let mut core = core()?;
+    make_ready_leader(&mut core, 0)?;
+    let read = core.step(RaftEvent::ClientReceived {
+        local_token: LocalToken(81),
+        key: RequestKey {
+            client_id: "reader".into(),
+            request_id: "81".into(),
+        },
+        request: ClientRequest::ClusterStatus,
+        deadline: LogicalTime(10_000),
+    });
+    let (rpc_id, generation, context) = read_probe(&read, "n2").ok_or("missing read probe")?;
+    let _ = core.step(RaftEvent::ClientExpired {
+        local_token: LocalToken(81),
+    });
+
+    let response = core.step(RaftEvent::RpcCompleted {
+        rpc_id,
+        peer: node("n2")?,
+        sent_term: Term(1),
+        generation,
+        result: Ok(RpcResponse::Append(AppendResponse {
+            term: Term(2),
+            success: false,
+            match_index: LogIndex(0),
+            conflict_index: None,
+            conflict_term: None,
+            read_context: Some(context),
+        })),
+    });
+    assert_eq!(core.status()?.term, Term(2));
+    assert!(response.iter().any(|effect| matches!(effect,
+        Effect::Persist { batch, .. } if batch.hard_state.as_ref().is_some_and(|hard| hard.current_term == Term(2)))));
+    assert!(
+        !response
+            .iter()
+            .any(|effect| matches!(effect, Effect::ServeRead { .. }))
+    );
+    Ok(())
+}
+
 fn client_entry(index: u64, key: RequestKey, command: ClientCommand) -> LogEntry {
     LogEntry {
         index: LogIndex(index),

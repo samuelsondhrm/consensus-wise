@@ -421,15 +421,44 @@ impl RaftCore {
                     votes,
                 },
             );
-            let peers: Vec<_> = configuration
-                .voters
-                .keys()
-                .filter(|id| **id != self.config.node_id)
-                .cloned()
-                .collect();
+            effects.extend(self.send_missing_read_probes()?);
+        }
+        Ok(effects)
+    }
+
+    fn send_missing_read_probes(&mut self) -> Decisions {
+        let mut effects = Vec::new();
+        let contexts: Vec<_> = self.state.read_rounds.keys().copied().collect();
+        for context in contexts {
+            let Some(round) = self.state.read_rounds.get(&context) else {
+                continue;
+            };
+            let term = round.term;
+            let configuration = round.configuration.clone();
+            let votes = round.votes.clone();
+            if self.state.role != Role::Leader
+                || term != self.state.hard.current_term
+                || configuration != *self.state.log.effective_configuration()
+                || membership::has_quorum(&configuration, &votes)
+            {
+                continue;
+            }
+            let peers: Vec<_> =
+                configuration
+                    .voters
+                    .keys()
+                    .filter(|peer| {
+                        **peer != self.config.node_id
+                            && !votes.contains(*peer)
+                            && !self.state.rpcs.values().any(|rpc| {
+                                &rpc.peer == *peer && matches!(rpc.kind, RpcKind::Read(_))
+                            })
+                    })
+                    .cloned()
+                    .collect();
             for peer in peers {
                 let message = RpcRequest::Append(raft_types::AppendRequest {
-                    term: self.state.hard.current_term,
+                    term,
                     leader_id: self.config.node_id.clone(),
                     prev_log_index: self.state.log.last_index(),
                     prev_log_term: self.state.log.last_term(),
@@ -946,7 +975,7 @@ impl RaftCore {
     }
 
     fn heartbeat(&mut self) -> Decisions {
-        let mut effects = vec![];
+        let mut effects = self.send_missing_read_probes()?;
         for peer in self.replica_peers()? {
             effects.extend(self.replicate(&peer, true)?);
         }

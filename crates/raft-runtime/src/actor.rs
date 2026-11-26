@@ -301,6 +301,7 @@ struct Outbound {
     message: RpcRequest,
     term: Term,
     generation: TimerGeneration,
+    enqueued_at: Instant,
     deadline: Instant,
     address: Option<String>,
 }
@@ -518,6 +519,10 @@ impl<C: EventCore> Actor<C> {
                     let now = Instant::now();
                     if let Some(timer) = timer.filter(|timer| timer.deadline <= now) {
                         *self.timer_slot(timer.kind) = None;
+                        self.expire_waiters()?;
+                        if self.timer_slot(timer.kind).is_some() {
+                            continue;
+                        }
                         let logical_time = self.logical_time(now);
                         self.log("timer_fired", json!({
                             "timer_kind": timer_name(timer.kind),
@@ -794,8 +799,9 @@ impl<C: EventCore> Actor<C> {
             return Err(ActorError::Capacity("pending outbound RPC"));
         }
         let address = self.core.address(&peer)?;
+        let enqueued_at = Instant::now();
         let deadline = deadline_after(
-            Instant::now(),
+            enqueued_at,
             Millis(self.config.timing.rpc_timeout_ms),
             "RPC",
         )?;
@@ -805,6 +811,7 @@ impl<C: EventCore> Actor<C> {
             message,
             term,
             generation,
+            enqueued_at,
             deadline,
             address,
         });
@@ -866,16 +873,7 @@ impl<C: EventCore> Actor<C> {
                 break;
             };
             self.active_peers.insert(rpc.peer.clone());
-            self.log(
-                "rpc_started",
-                json!({
-                    "rpc_id": rpc.rpc_id,
-                    "peer_id": rpc.peer,
-                    "rpc_kind": rpc_name(&rpc.message),
-                    "sent_term": rpc.term,
-                    "timer_generation": rpc.generation,
-                }),
-            );
+            self.log("rpc_started", rpc_started_fields(&rpc, Instant::now()));
             self.rpc_tasks.spawn(rpc.send(
                 self.config.limits.max_frame_bytes,
                 self.config.limits.snapshot_chunk_bytes,
@@ -999,6 +997,21 @@ fn rpc_name(request: &RpcRequest) -> &'static str {
         RpcRequest::Append(_) => "append_entries",
         RpcRequest::Snapshot(_) => "install_snapshot",
     }
+}
+
+fn rpc_started_fields(rpc: &Outbound, started_at: Instant) -> Value {
+    json!({
+        "rpc_id": rpc.rpc_id,
+        "peer_id": rpc.peer,
+        "rpc_kind": rpc_name(&rpc.message),
+        "sent_term": rpc.term,
+        "timer_generation": rpc.generation,
+        "read_context": match &rpc.message {
+            RpcRequest::Append(request) => request.read_context,
+            _ => None,
+        },
+        "queue_wait_ms": u64::try_from(started_at.saturating_duration_since(rpc.enqueued_at).as_millis()).unwrap_or(u64::MAX),
+    })
 }
 
 fn deadline_after(now: Instant, delay: Millis, label: &'static str) -> Result<Instant, ActorError> {
