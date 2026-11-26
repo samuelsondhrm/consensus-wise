@@ -8,8 +8,8 @@ import signal
 import subprocess
 import sys
 
-from compose_partition import TOOLS, call, endpoints, tool
-from compose_scenario import Compose, NODES
+from compose_partition import TOOLS, call, tool
+from compose_scenario import Compose, NODES, ROOT
 
 
 HANDLE = "2f01:"
@@ -22,15 +22,37 @@ def command(container, *args, net_admin=False):
     return result.stdout
 
 
-def interfaces(nodes):
-    for index, node in enumerate(NODES):
+def selected_endpoints(compose, names, selected):
+    result = {}
+    for node in names:
+        container = compose.run("ps", "-a", "-q", node).stdout.strip()
+        if not container:
+            result[node] = (None, None)
+            continue
+        inspected = json.loads(call("docker", "inspect", container).stdout)[0]
+        settings = inspected["NetworkSettings"]
+        network = settings["Networks"].get(f"{compose.project}_default", {})
+        address = network.get("IPAddress")
+        if node in selected and not inspected["State"]["Running"]:
+            raise RuntimeError(f"{node} is not running; only running nodes can be inspected or changed")
+        result[node] = (container, address)
+    return result
+
+
+def interfaces(nodes, selected, peer_names, operation):
+    for node, peer_name in zip(selected, peer_names):
         container, _ = nodes[node]
-        peer = nodes[NODES[(index + 1) % len(NODES)]][1]
-        routes = json.loads(command(container, "ip", "-j", "route", "get", peer))
+        peer = nodes[peer_name][1]
+        if peer:
+            routes = json.loads(command(container, "ip", "-j", "route", "get", peer))
+        elif operation in ("off", "show"):
+            routes = json.loads(command(container, "ip", "-j", "route", "show", "default"))
+        else:
+            raise RuntimeError(f"No route target available for {node}; provide a running peer")
         dev = routes[0].get("dev")
         if not dev or dev == "lo":
             raise RuntimeError(f"Cannot identify the inter-node interface for {node}")
-        yield node, container, dev, peer
+        yield node, container, dev, peer or "default route"
 
 
 def qdiscs(container, dev):
@@ -86,9 +108,11 @@ def apply(configured, path):
             attempted.append(entry)
             command(container, "tc", "qdisc", "add", "dev", dev, "root", "handle", HANDLE,
                     "netem", *args, net_admin=True)
+            print(f"{node} {dev}: verification evidence before rollback if needed:\n"
+                  f"{command(container, 'tc', '-s', 'qdisc', 'show', 'dev', dev).strip()}",
+                  flush=True)
             if not installed(container, dev):
                 raise RuntimeError(f"{node} {dev}: netem did not become active")
-            print(f"{node} {dev}: {command(container, 'tc', '-s', 'qdisc', 'show', 'dev', dev).strip()}")
         measure(configured, "with netem")
     except BaseException:
         try:
@@ -101,17 +125,49 @@ def apply(configured, path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--project", required=True, help="Name of an existing Raft Compose project")
+    parser.add_argument("--rehearsal", action="store_true",
+                        help="include the six-node rehearsal Compose override")
+
+    def add_node_args(command_parser):
+        command_parser.add_argument("--nodes", nargs="+", choices=tuple(f"node-{i}" for i in range(1, 7)),
+                                    help="running nodes to inspect or impair (default: four voters)")
+        command_parser.add_argument("--peer", choices=tuple(f"node-{i}" for i in range(1, 7)),
+                                    help="route target node for a single selected node")
+
     modes = parser.add_subparsers(dest="operation", required=True)
     on = modes.add_parser("on")
+    add_node_args(on)
     on.add_argument("--profile-file", type=Path, required=True)
-    modes.add_parser("off")
+    off = modes.add_parser("off")
+    add_node_args(off)
+    show = modes.add_parser("show")
+    add_node_args(show)
     args = parser.parse_args()
+    selected = args.nodes or list(NODES)
+    if len(selected) == 1 and not args.peer:
+        parser.error("--peer is required when --nodes selects one node")
+    peer_names = ([args.peer] if len(selected) == 1 else
+                  [selected[(index + 1) % len(selected)] for index in range(len(selected))])
+    names = tuple(dict.fromkeys((*selected, *peer_names)))
+    overrides = (ROOT / "deploy/compose.rehearsal.yaml",) if args.rehearsal else ()
+    if args.rehearsal:
+        import os
+        gate_dir = Path(os.environ.get("REHEARSAL_GATE_DIR", ""))
+        if not gate_dir.is_absolute() or not gate_dir.is_dir():
+            parser.error("--rehearsal requires REHEARSAL_GATE_DIR to be an existing absolute directory")
+        os.environ["COMPOSE_PROFILES"] = "joiners"
+        names = tuple(dict.fromkeys((*names, *(f"node-{i}" for i in range(1, 7)))))
     call("docker", "image", "inspect", TOOLS)
-    configured = list(interfaces(endpoints(Compose("netem", project=args.project))))
+    compose = Compose("netem", project=args.project, overrides=overrides)
+    endpoints = selected_endpoints(compose, names, selected)
+    configured = list(interfaces(endpoints, selected, peer_names, args.operation))
     if args.operation == "on":
         apply(configured, args.profile_file)
-    else:
+    elif args.operation == "off":
         remove(configured)
+    else:
+        for node, container, dev, _ in configured:
+            print(f"{node} {dev}: {command(container, 'tc', '-s', 'qdisc', 'show', 'dev', dev).strip()}")
 
 
 def interrupt(_signal, _frame):

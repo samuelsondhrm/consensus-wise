@@ -35,30 +35,172 @@ Apply logs identify the term, leader, configuration and the index delivered
 to the state machine. Capture the client identity from stderr before any
 retry. Use separate `--session` paths for the two concurrent clients.
 
-## Finish the course sequence as the dependencies land
+## PIC4 impairment rehearsal
 
-1. Start four servers and an independent client. Apply the course impairment
-   profile (`deploy/netem-course.json`) and capture the qdisc plus latency
-   measurements. Docker Desktop on WSL2 lacks netem; on Windows, run the
-   `deploy/local` configs natively on localhost with the course clumsy settings.
-2. Show the heartbeat and leader. Run ping
-   and the leader set/append/get sequence. Start reads from followers so the
-   CLI demonstrates redirects. Use [course fixtures](../tests/fixtures/README.md)
-   for operation arguments and expected output.
-3. Run the ruby and ayumu clients concurrently, preserving each session's
-   order. Verify the resulting values through follower seeds.
-4. Kill the elected leader. Show the remaining three elect a successor,
-   then continue with length, delete, and append. Bring the old node back
-   with the same identity and volume. Show it catch up, then run the keys
-   3/4 sequence and inspect the leader's `request-log`.
-5. Start the joiner with the same initial voter list and add it. Query the log
-   through the joiner and leader. Run concurrent remove/add requests and the
-   two writes from the course sequence. Confirm that membership changes commit
-   one at a time while writes proceed.
-6. Show the atomic-transaction fixture. Stop one follower, write more than
+Use a new project name and clean volumes. This config is deliberately an
+override: ordinary `compose.yaml` startup remains unchanged. It gives all six
+identities 8-15 s election timing, 3 s RPC timeout, and 35 s server client
+deadline. Always pass `--timeout-ms 45000` to `raft-cli`: its 10 s default is a
+separate end-to-end deadline covering every redirect.
+
+The rehearsal entrypoint waits for `$REHEARSAL_GATE_DIR/node-N.ready` before
+running `raft-server`. The override requires `REHEARSAL_GATE_DIR`; set it to a
+unique absolute directory per project. Its bind mount is read-only in every
+container, so only the host runner can release a node. Thus initial nodes,
+restarts, and joiners cannot begin Raft participation until the impairment
+helper has installed and checked that node's qdisc. For a new local run:
+
+```sh
+PROJECT=pic4-$(date +%Y%m%d-%H%M%S)
+mkdir -p /tmp/opencode
+export REHEARSAL_GATE_DIR="$(mktemp -d "/tmp/opencode/$PROJECT-gates.XXXXXX")"
+case "$REHEARSAL_GATE_DIR" in /*) ;; *) echo 'REHEARSAL_GATE_DIR must be absolute' >&2; exit 2;; esac
+rm -f "$REHEARSAL_GATE_DIR"/node-{1,2,3,4,5,6}.ready
+docker compose -p "$PROJECT" --profile joiners -f deploy/compose.yaml \
+  -f deploy/compose.rehearsal.yaml config
+docker compose -p "$PROJECT" --profile joiners -f deploy/compose.yaml \
+  -f deploy/compose.rehearsal.yaml up -d node-1 node-2 node-3 node-4
+```
+
+For concurrent projects, create and export a different gate directory per
+project; never share readiness markers between Compose projects.
+
+Build the fault toolbox separately if it is not already available. Capture all
+commands/output in the external one-off runner's transcript (`tee`); do not put
+that runner or evidence in Git. `compose_netem.py on` reports the pre-profile
+and impaired ping plus the active qdisc. For all four initial nodes:
+
+```sh
+docker build -f deploy/Dockerfile.faults -t consensus-wise-faults:local . &&
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal on \
+  --profile-file deploy/netem-course.json &&
+  touch "$REHEARSAL_GATE_DIR"/node-{1,2,3,4}.ready
+```
+
+Only after every qdisc is verified, release those four gates. Show `git status
+--short`, `git log -5 --oneline`, [architecture](architecture.md), container
+status, startup/election/heartbeat logs, qdisc and measured RTT. Use the
+separate client container/session, show ping, the leader set/append/get and
+follower redirects, then the ruby and ayumu sessions concurrently (preserve
+each session's order). Include `--timeout-ms 45000` on every CLI invocation.
+The initial course sequence and expected outputs are in
+[course fixtures](../tests/fixtures/README.md).
+
+When killing the elected leader, first remove its ready marker, then kill it.
+After the three-node successor and the five required successful operations,
+start the same Compose service so it retains identity and volume. Keep this
+order before restart: `strln 1`, `strln 2`, `del 1`, `append 2 TE`,
+`append 2 R`. Both lengths must be `3`; delete returns `ABC`. Immediately
+before `start`, remove the old marker; after `start`, apply and verify netem on
+that single node, capture RTT and `tc -s qdisc`, and only then recreate its
+marker. Confirm catch-up/profile; then perform `set 3 ""`, `append 3 UwU`,
+`append 4 Onii-Chan`, and `append 4 Daisuki`. Through the returning node verify
+key 2=`SISTER`, key 3=`UwU`, key 4=`Onii-ChanDaisuki`; show leader
+`request-log`.
+
+Set `OLD_LEADER` to the elected service shown in the logs, then kill it:
+
+```sh
+OLD_LEADER=${OLD_LEADER:?set former leader, e.g. node-2}
+dc=(docker compose -p "$PROJECT" --profile joiners --profile tools \
+  -f deploy/compose.yaml -f deploy/compose.rehearsal.yaml)
+rm -f "$REHEARSAL_GATE_DIR/$OLD_LEADER.ready" &&
+  "${dc[@]}" kill -s SIGKILL "$OLD_LEADER"
+```
+
+Show the election on the three survivors. Set `LEADER` to the successor and
+run the five operations sequentially, keeping each result:
+
+```sh
+LEADER=${LEADER:?set elected successor, e.g. node-3}
+LEADER_ADDR="${LEADER}:7000"
+SESSION=course-a5.json
+"${dc[@]}" run --rm -T client --node "$LEADER_ADDR" --timeout-ms 45000 --session "$SESSION" execute strln 1
+"${dc[@]}" run --rm -T client --node "$LEADER_ADDR" --timeout-ms 45000 --session "$SESSION" execute strln 2
+"${dc[@]}" run --rm -T client --node "$LEADER_ADDR" --timeout-ms 45000 --session "$SESSION" execute del 1
+"${dc[@]}" run --rm -T client --node "$LEADER_ADDR" --timeout-ms 45000 --session "$SESSION" execute append 2 TE
+"${dc[@]}" run --rm -T client --node "$LEADER_ADDR" --timeout-ms 45000 --session "$SESSION" execute append 2 R
+```
+
+After all five operations succeed, restart the same service, retaining its
+identity and named volume. The successor is the running peer for verification:
+
+```sh
+rm -f "$REHEARSAL_GATE_DIR/$OLD_LEADER.ready" &&
+"${dc[@]}" start "$OLD_LEADER" &&
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal on \
+  --nodes "$OLD_LEADER" --peer "$LEADER" --profile-file deploy/netem-course.json &&
+  touch "$REHEARSAL_GATE_DIR/$OLD_LEADER.ready"
+```
+
+Use the same closed-gate order for both membership joiners. Start node-5 with
+the four-voter initial configuration, apply netem targeted to it, record the
+qdisc/RTT, then release its marker and add it as a member. Verify catch-up;
+query `request-log` through the joiner (show the redirect) and directly via
+leader. Later remove one member and start node-6 as a different joiner; install
+and verify its qdisc before releasing it. While staging continues, submit
+`set crocodilo bombardino` and `set tung-tung-tung sahur` without waiting for
+synchronization. Once complete, show both request-log routes again. Do not
+count container creation as membership change.
+
+For each joiner, start it while gated, apply and verify netem, then release its
+marker. Use `node-5` first, and `node-6` later after removal:
+
+```sh
+JOINER=node-5
+rm -f "$REHEARSAL_GATE_DIR/$JOINER.ready" &&
+"${dc[@]}" up -d "$JOINER" &&
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal on \
+  --nodes "$JOINER" --peer "$LEADER" --profile-file deploy/netem-course.json &&
+  touch "$REHEARSAL_GATE_DIR/$JOINER.ready"
+```
+
+The named-node helper commands (select a peer for a single node) are:
+
+```sh
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal show --nodes node-1 --peer node-2
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal on --nodes node-5 --peer node-1 \
+  --profile-file deploy/netem-course.json
+```
+
+The helper validates that `REHEARSAL_GATE_DIR` is set to an existing absolute
+directory for every `--rehearsal` command. Its `--nodes` arguments follow the
+operation, as shown above. For cleanup, include only currently running nodes
+that still have rehearsal qdiscs; if a chosen peer has been stopped/removed,
+`off` falls back to that node's default-route interface instead of requiring
+the peer container to be running.
+
+For every phase retain the RTT and `tc -s qdisc` output, timestamped full
+Compose logs, and each operation's command/status in the external transcript.
+At a failure, save those artifacts before any cleanup; keep the affected gate
+closed. `compose_netem.py off` removes only its `2f01:` qdisc, and must be
+called on every node where it was installed. Only after evidence is saved:
+
+`on` prints and flushes targeted `tc -s qdisc show dev <interface>` output
+immediately after install and before checking the qdisc or its safe rollback.
+Keep the runner transcript attached from command start so failed verification
+evidence is not lost.
+
+```sh
+docker compose -p "$PROJECT" --profile joiners -f deploy/compose.yaml \
+  -f deploy/compose.rehearsal.yaml logs --timestamps --no-color >"/tmp/$PROJECT-compose.log" 2>&1
+python3 scripts/compose_netem.py --project "$PROJECT" --rehearsal off --nodes node-1 node-2 node-3 node-4 node-5 node-6
+docker compose -p "$PROJECT" --profile joiners -f deploy/compose.yaml \
+  -f deploy/compose.rehearsal.yaml down --volumes --remove-orphans
+rm -f "$REHEARSAL_GATE_DIR"/node-{1,2,3,4,5,6}.ready
+rm -rf "$REHEARSAL_GATE_DIR"
+```
+
+Never run `down --volumes` against a normal/persistent project. Docker Desktop
+on WSL2 lacks netem; on Windows use the `deploy/local` configs and course
+clumsy settings instead.
+
+## Bonus, separate from the official sequence
+
+1. Show the atomic-transaction fixture. Stop one follower, write more than
    `limits.snapshot_trigger_entries` entries, restart it and show it catching
    up through a snapshot after compaction; verify KV and dedup after restart.
-7. Remove fault rules and stop the cluster. Repeat from a clean checkout
+2. Remove fault rules and stop the cluster. Repeat from a clean checkout
    with the other team members before final sign-off.
 
 Normal shutdown or restart keeps data.

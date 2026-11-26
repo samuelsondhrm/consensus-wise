@@ -1,0 +1,42 @@
+services:
+  node-1:
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-1.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    volumes:
+      - ./rehearsal/configs/node-1.json:/etc/raft/node.json:ro
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+  node-2:
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-2.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    volumes:
+      - ./rehearsal/configs/node-2.json:/etc/raft/node.json:ro
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+  node-3:
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-3.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    volumes:
+      - ./rehearsal/configs/node-3.json:/etc/raft/node.json:ro
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+  node-4:
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-4.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    volumes:
+      - ./rehearsal/configs/node-4.json:/etc/raft/node.json:ro
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+  node-5:
+    profiles: [joiners]
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-5.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    volumes:
+      - ./rehearsal/configs/node-5.json:/etc/raft/node.json:ro
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+  node-6:
+    image: consensus-wise:local
+    pull_policy: never
+    profiles: [joiners]
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec", "while [ ! -f /run/rehearsal/gates/node-6.ready ]; do sleep 0.1; done; exec raft-server --config /etc/raft/node.json"]
+    environment:
+      RAFT_LOG_FORMAT: "${RAFT_LOG_FORMAT:-json}"
+    volumes:
+      - ./rehearsal/configs/node-6.json:/etc/raft/node.json:ro
+      - node-6-data:/data
+      - ${REHEARSAL_GATE_DIR:?set REHEARSAL_GATE_DIR to an absolute per-run directory}:/run/rehearsal/gates:ro
+
+volumes:
+  node-6-data:
