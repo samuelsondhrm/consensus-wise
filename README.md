@@ -1,5 +1,11 @@
 # consensus-wise
 
+A distributed key-value store in Rust, built on our own implementation of the Raft consensus algorithm.
+
+<p align="center"><img src="docs/preview.gif" alt="Four Raft nodes in a terminal: a key is written, the leader is killed, another node becomes leader, and the key is read back" width="860"></p>
+
+The demo runs four nodes. It writes a key, kills the leader, and waits for the others to elect a new one. The key is still there, and the cluster accepts new writes with three of four nodes.
+
 _Consensus, one election at a time._
 
 **consensus-wise** is a distributed key-value store built in Rust, with a
